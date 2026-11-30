@@ -6,6 +6,7 @@ import { MsalProvider } from "@azure/msal-react";
 import { msalConfig } from "./authConfig";
 import App from "./App";
 import "./index.css";
+import "./responsive.css";   // [BTL-2026-11-30] project-wide mobile layer — keep LAST
 
 export const msalInstance = new PublicClientApplication(msalConfig);
 

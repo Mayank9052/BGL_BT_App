@@ -529,3 +529,16 @@
   .admin-tab                { padding: 8px 12px; font-size: 12px; }
   .admin-modal              { padding: 20px; }
 }
+/* ─── [BTL-2026-11-30] Duplicate staff logins ─────────────────────────────── */
+.admin-dup-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: #fff7ed;
+  border: 1px solid #fed7aa; border-left: 4px solid #ea580c; border-radius: 9px; padding: 10px 14px;
+  margin: 0 0 12px; font-size: 13px; color: #9a3412; }
+.admin-dup-bar > span { flex: 1 1 260px; }
+.admin-dup-chip { display: inline-block; margin-left: 8px; font-size: 10px; font-weight: 800; letter-spacing: .03em;
+  text-transform: uppercase; background: #ffedd5; color: #c2410c; border: 1px solid #fed7aa; border-radius: 10px; padding: 1px 8px; }
+.admin-row--dup td { background: #fffaf5 !important; }
+.admin-dup-del { display: inline-flex; align-items: center; justify-content: center; gap: 5px; border-radius: 7px;
+  padding: 6px 13px; font: 700 12px inherit; font-family: inherit; cursor: pointer; white-space: nowrap;
+  background: #fee2e2; color: #b91c1c; border: 1.5px solid #fecaca; transition: background .15s; }
+.admin-dup-del:hover:not(:disabled) { background: #fecaca; }
+.admin-dup-del:disabled { opacity: .6; cursor: progress; }

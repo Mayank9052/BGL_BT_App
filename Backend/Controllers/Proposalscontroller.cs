@@ -328,6 +328,12 @@ public class ProposalsController : ControllerBase
         if ((proposal.Status is "Approved" or "Rejected") && !isBudgetAdditionEdit)
             return Conflict(new { message = $"This proposal was already {proposal.Status} and cannot be modified." });
 
+        // [BTL-2026-11-30] Maker edit (Dealer / RSM / TSM / ZSM / Commando local login):
+        // allowed while the proposal is Pending and NOT yet forwarded to the Final Approver, or when it
+        // was sent back (NeedsRevision) — only for a proposal of their own dealer / team.
+        var makerErr = await MakerEditErrorAsync(proposal);
+        if (makerErr is not null) return makerErr;
+
         if (dto.Activities is null || dto.Activities.Count == 0)
             return BadRequest(new { message = "At least one activity is required." });
 
@@ -1239,6 +1245,45 @@ public class ProposalsController : ControllerBase
     // ─────────────────────────────────────────────────────────────────────────
     // HELPERS
     // ─────────────────────────────────────────────────────────────────────────
+
+    // [BTL-2026-11-30] null = edit allowed. Azure (staff) users are unchanged — only local logins are checked.
+    private async Task<ActionResult?> MakerEditErrorAsync(Proposal p)
+    {
+        if (!int.TryParse(User.FindFirstValue("sub"), out var uid)) return null;       // Azure login → existing rules
+        var u = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == uid);
+        if (u is null) return Unauthorized();
+        var role = (u.Role ?? "").Trim();
+        var isDealer = role.Equals("Dealer", StringComparison.OrdinalIgnoreCase);
+        var isStaff  = new[] { "RSM", "TSM", "ZSM", "Commando" }.Contains(role, StringComparer.OrdinalIgnoreCase);
+        if (!isDealer && !isStaff) return null;
+
+        if (p.Status == "Pending" && !string.IsNullOrWhiteSpace(p.CheckedByEmail))
+            return Conflict(new { message = "This proposal is already forwarded to the Final Approver and can no longer be edited. Contact the Checker." });
+        if (p.Status is not ("Pending" or "NeedsRevision"))
+            return Conflict(new { message = $"This proposal is {p.Status} and cannot be edited." });
+
+        var me = (u.Email ?? "").Trim();
+        bool own = string.Equals(p.SubmittedBy, me, StringComparison.OrdinalIgnoreCase);
+        if (!own && isDealer)
+        {
+            var map = await DealerNameMatcher.FindMappingAsync(_db, u.DealerName);
+            own = DealerNameMatcher.SameDealer(u.DealerName, p.DealerName)
+               || (map is not null && DealerNameMatcher.SameDealer(map.DealerName, p.DealerName));
+        }
+        if (!own && isStaff)
+        {
+            var key = DealerNameMatcher.Normalize(u.DisplayName);
+            own = key.Length > 0 && (DealerNameMatcher.Normalize(p.RsmName) == key
+                                  || DealerNameMatcher.Normalize(p.TsmName) == key
+                                  || DealerNameMatcher.Normalize(p.CommandoName) == key);
+            if (!own)
+            {
+                var map = await DealerNameMatcher.FindMappingAsync(_db, p.DealerName);
+                own = map is not null && DealerNameMatcher.TeamEmails(map).Contains(me, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+        return own ? null : StatusCode(403, new { message = "You can edit only proposals of your own dealer / team." });
+    }
     private string CurrentUserEmail() =>
         User.FindFirstValue("preferred_username")
         ?? User.FindFirstValue("email")                 // ← local-login JWT (RSM/TSM/Commando/Dealer)

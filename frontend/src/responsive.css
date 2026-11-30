@@ -1,0 +1,112 @@
+/* ════════════════════════════════════════════════════════════════════════════
+   src/responsive.css                       BGauss BTL · [BTL-2026-11-30]
+   Project-wide mobile / tablet layer. Imported LAST in main.tsx, so it refines every
+   page without touching page CSS. Desktop (> 1024px) is NOT changed by this file.
+   Covers: page gutters, headers, filter bars, KPI grids, tables (horizontal scroll),
+   pop-ups (full-screen on phones), inline-styled modals in Staff / Dealer / Approver
+   dashboards, forms (no iOS zoom), buttons (touch size).
+   ════════════════════════════════════════════════════════════════════════════ */
+
+/* ── All sizes: nothing may push the page wider than the screen ── */
+html, body { max-width: 100%; overflow-x: hidden; }
+img, video, canvas, svg { max-width: 100%; }
+.app-layout-body, .app-layout-content { min-width: 0; }
+
+/* Every table wrapper scrolls sideways instead of stretching the page */
+.dash-table-wrap, .ap-table-wrap, .an-table-wrap, .admin-users-table-wrap, .acc-table-wrap, .aa-table-wrap,
+.rp-table-scroll, .rsm-table-scroll, .rsm-table-wrap, .rsm-panel-table-wrap {
+  overflow-x: auto; -webkit-overflow-scrolling: touch; max-width: 100%;
+}
+
+/* ════════════════════════ TABLET ≤ 1024px ════════════════════════ */
+@media (max-width: 1024px) {
+  .dash-kpi-grid, .an-kpi-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+  .ap-stats { grid-template-columns: repeat(3, minmax(0, 1fr)) !important; }
+}
+
+/* ════════════════════════ PHONE ≤ 768px ════════════════════════ */
+@media (max-width: 768px) {
+  /* page gutters */
+  .dash-root, .ap-page, .ap-main, .an-root, .admin-users-page, .rp-page, .rsm-page, .acc-page, .aa-page {
+    padding-left: 12px !important; padding-right: 12px !important;
+  }
+  .app-layout-content { padding-bottom: 90px; }          /* room for the floating chat bubble */
+
+  /* page headers: title on top, buttons below and full width */
+  .dash-header, .ap-page-header, .an-header, .rp-header, .admin-users-head, .acc-head, .ap-section-header {
+    flex-direction: column !important; align-items: stretch !important; gap: 10px !important;
+  }
+  .dash-header > div:last-child, .rp-header-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .dash-header > div:last-child > button, .rp-header-btns > button { flex: 1 1 140px; }
+  .dash-title, .ap-page-title, .admin-users-head h1, .rp-title { font-size: 20px !important; }
+
+  /* filter bars: one control per row, search full width */
+  .dash-filter-bar, .ap-filters, .an-filters, .dash-global-filter-bar, .rp-filter-row, .acc-filters, .aa-filters {
+    flex-wrap: wrap !important; gap: 8px !important;
+  }
+  .dash-filter-bar > *, .ap-filters > *, .an-filters > *, .dash-global-filter-bar > *, .rp-filter-row > * {
+    flex: 1 1 calc(50% - 8px) !important; min-width: 0 !important; max-width: 100% !important;
+  }
+  .dash-search, .ap-search { flex-basis: 100% !important; }
+  .ap-filters input[type="date"] { min-width: 0; flex: 1 1 auto; }
+
+  /* KPI / stat grids: 2 per row */
+  .dash-kpi-grid, .an-kpi-grid, .ap-stats { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; gap: 8px !important; }
+  .dash-kpi-card, .ap-stat, .ap-stat-card { padding: 10px 12px !important; }
+  .dash-kpi-value, .ap-stat-val { font-size: 20px !important; }
+
+  /* tabs scroll sideways */
+  .admin-tabs, .an-tabs, .rp-tabs, .dash-report-tabs { overflow-x: auto; flex-wrap: nowrap !important; scrollbar-width: none; }
+  .admin-tabs::-webkit-scrollbar, .an-tabs::-webkit-scrollbar, .rp-tabs::-webkit-scrollbar { display: none; }
+  .admin-tab, .rp-tab { flex-shrink: 0; }
+
+  /* forms: 16px stops iPhone auto-zoom; touch-friendly height */
+  input:not([type="checkbox"]):not([type="radio"]):not([type="file"]), select, textarea { font-size: 16px !important; }
+  button, .admin-edit-btn, .admin-save-btn, .admin-cancel-btn, .admin-reset-btn, .dd-view-btn { min-height: 34px; }
+
+  /* grids used in forms / detail cards collapse */
+  .admin-dealer-form-grid, .rsm-review-grid, .ap-meta-grid { grid-template-columns: 1fr 1fr !important; }
+
+  /* ── Inline-styled pop-ups (Staff / Dealer dashboards, team history, viewers) ──
+     React writes style="position: fixed; inset: 0px; …" — make the inner box full-width */
+  div[style*="position: fixed"][style*="inset: 0"] { padding: 0 !important; }
+  div[style*="position: fixed"][style*="inset: 0"] > div[style*="max-width"] {
+    max-width: 100% !important; width: 100% !important; min-height: 100vh;
+    border-radius: 0 !important; margin: 0 !important;
+  }
+  div[style*="position: fixed"][style*="inset: 0"] > div > div[style*="padding: 20px 24px"],
+  div[style*="position: fixed"][style*="inset: 0"] > div > div[style*="padding: 18px 24px"] {
+    padding-left: 14px !important; padding-right: 14px !important;
+  }
+  /* Approver full-screen review: top bar wraps instead of overflowing */
+  div[style*="position: fixed"][style*="z-index: 900"] > div[style*="height: 58px"] {
+    height: auto !important; min-height: 58px; flex-wrap: wrap; gap: 8px; padding: 8px 12px !important;
+  }
+  div[style*="position: fixed"][style*="z-index: 900"] > div[style*="overflow-y: auto"] { padding: 14px 10px 40px !important; }
+
+  /* class-based modals */
+  .admin-modal { padding: 20px 16px !important; max-height: 100vh; overflow-y: auto; }
+  .acc-modal-box { max-height: 100vh !important; }
+
+  /* pagers stack */
+  .tt-pager, .ap-pager { flex-wrap: wrap; gap: 8px; }
+
+  /* toast above the bottom edge */
+  .ap-toast { left: 12px !important; right: 12px !important; bottom: 16px !important; }
+}
+
+/* ════════════════════════ SMALL PHONE ≤ 480px ════════════════════════ */
+@media (max-width: 480px) {
+  .dash-filter-bar > *, .ap-filters > *, .an-filters > *, .dash-global-filter-bar > *, .rp-filter-row > * {
+    flex-basis: 100% !important;
+  }
+  .dash-kpi-grid, .an-kpi-grid, .ap-stats { gap: 6px !important; }
+  .admin-dealer-form-grid, .rsm-review-grid, .ap-meta-grid { grid-template-columns: 1fr !important; }
+  .admin-row-actions { flex-direction: row !important; flex-wrap: wrap; }
+  div[style*="grid-template-columns: repeat(auto-fill, minmax(200px"],
+  div[style*="grid-template-columns: repeat(auto-fill, minmax(180px"] {
+    grid-template-columns: 1fr 1fr !important;
+  }
+}
+
+/* Login page: mobile layout lives in pages/LoginPage.css (3D login, 30.11.2026) */

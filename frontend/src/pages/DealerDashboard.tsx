@@ -291,7 +291,11 @@ export default function DealerDashboard() {
     ].filter(Boolean))).sort((a, b) => a.localeCompare(b))], [proposals, myDealers]);
   const showDealerCol = isStaff || new Set(proposals.map(p => p.dealerName)).size > 1;
   const normName = (s?: string | null) => (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const editPath = (id: string) => isStaff ? `/rsm-form?edit=${id}` : `/dealer-proposal?edit=${id}`;
+  // [BTL-2026-11-30] staff layout has no /rsm-form route → /staff-proposal
+  const editPath = (id: string) => isStaff ? `/staff-proposal?edit=${id}` : `/dealer-proposal?edit=${id}`;
+  // Maker may edit while Pending and NOT yet forwarded to the Final Approver, or when sent back.
+  const canEdit = (p: ProposalResponse) =>
+    p.status === "NeedsRevision" || (p.status === "Pending" && !p.checkedByEmail);
   const newPath  = isStaff ? "/rsm-form" : "/dealer-proposal";
 
   const baseFiltered = useMemo(() => proposals.filter(p => {
@@ -1076,7 +1080,7 @@ export default function DealerDashboard() {
                     <td>{p.totalRetailTarget}</td>
                     <td>
                       <StatusPill status={p.status}/>
-                      {p.status==="NeedsRevision"&&(
+                      {canEdit(p)&&(
                         <button onClick={e=>{e.stopPropagation();navigate(editPath(p.id));}}
                           style={{ display:"block",marginTop:4,background:"#f59e0b",color:"#fff",
                             border:"none",borderRadius:5,padding:"2px 8px",fontSize:10,fontWeight:700,cursor:"pointer" }}>
@@ -1121,6 +1125,11 @@ export default function DealerDashboard() {
                 </div>
               </div>
               <StatusPill status={selected.status}/>
+              {selected.status==="Pending"&&canEdit(selected)&&(
+                <button onClick={() => navigate(editPath(selected.id))}
+                  title="Correct a mistake before the Checker forwards it to the Final Approver"
+                  style={{ background: "#f59e0b", color: "#fff", border: "none", borderRadius: 7, padding: "6px 14px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>✏ Edit</button>
+              )}
               <button onClick={closeModal} style={{ background:"rgba(255,255,255,0.12)",border:"none",color:"#fff",
                 borderRadius:8,width:32,height:32,display:"flex",alignItems:"center",justifyContent:"center",
                 cursor:"pointer",fontSize:16 }}>✕</button>

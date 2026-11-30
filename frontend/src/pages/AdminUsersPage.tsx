@@ -17,7 +17,7 @@ import {
 } from "../services/dealerAuthService";
 import {
   fetchStaffUsers, bulkPreviewStaff, bulkImportStaff, toggleStaffActive,
-  resetStaffPassword, type StaffAccount,
+  resetStaffPassword, deleteStaffUser, type StaffAccount,
   type StaffBulkPreviewResult, type StaffBulkImportResult,
 } from "../services/employeeAuthService";
 import { fetchDealers, type DealerOption } from "../services/dealerService";
@@ -282,15 +282,48 @@ export default function AdminUsersPage() {
   const [staffBulkLoading, setStaffBulkLoading] = useState<"preview"|"import"|null>(null);
   const [staffBulkError,   setStaffBulkError]   = useState<string|null>(null);
 
+  // ── [BTL-2026-11-30] Duplicate staff logins: same e-mail, or same name + role ──
+  // Keeper of each group = active → has Employee Code → has phone → logged in last → lowest id.
+  // Every other account in the group is a duplicate that can be deleted.
+  const [dupOnly, setDupOnly] = useState(false);
+  const [dupBusy, setDupBusy] = useState<string | null>(null);
+  const staffDup = useMemo(() => {
+    const norm = (v?: string | null) => (v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const groups = new Map<string, StaffAccount[]>();
+    const add = (k: string, s: StaffAccount) => { if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(s); };
+    for (const s of staff) {
+      const e = (s.email ?? "").trim().toLowerCase();
+      if (e && !e.endsWith("@staff.bgauss.local")) add("e:" + e, s);
+      const n = norm(s.displayName);
+      if (n) add(`n:${s.role}:${n}`, s);
+    }
+    const rank = (s: StaffAccount) =>
+      (s.isActive ? 0 : 1000) + (s.employeeCode ? 0 : 100) + (s.phoneNumber ? 0 : 10) + (s.lastLoginAt ? 0 : 1);
+    const dupOf = new Map<number, StaffAccount>();      // duplicate id → account kept
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      const keep = [...list].sort((a, b) => rank(a) - rank(b) ||
+        String(b.lastLoginAt ?? "").localeCompare(String(a.lastLoginAt ?? "")) || a.id - b.id)[0];
+      for (const s of list) if (s.id !== keep.id && !dupOf.has(s.id)) dupOf.set(s.id, keep);
+    }
+    // an account kept in one group is never also deleted as a duplicate of another
+    const keepIds = new Set([...dupOf.values()].map((k) => k.id));
+    for (const id of keepIds) dupOf.delete(id);
+    return dupOf;
+  }, [staff]);
+
   const filteredStaff = useMemo(() => {
     const q = staffSearch.trim().toLowerCase();
-    if (!q) return staff;
-    return staff.filter((s) =>
+    const base = dupOnly
+      ? staff.filter((s) => staffDup.has(s.id) || [...staffDup.values()].some((k) => k.id === s.id))
+      : staff;
+    if (!q) return base;
+    return base.filter((s) =>
       [s.displayName, s.email, s.employeeCode, s.role, s.phoneNumber]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q))
     );
-  }, [staff, staffSearch]);
+  }, [staff, staffSearch, dupOnly, staffDup]);
 
   // ── [BTL-2026-11-02] sorting + pagination for all four tables ────────────────
   const userTbl = useSortPage(filteredUsers, useMemo(() => ({
@@ -321,7 +354,7 @@ export default function AdminUsersPage() {
     phone:     (s: StaffAccount) => s.phoneNumber ?? "",
     lastLogin: (s: StaffAccount) => s.lastLoginAt ?? "",
     active:    (s: StaffAccount) => (s.isActive ? "Active" : "Inactive"),
-  }), []), { storageKey: "adm_staff", pageSize: 25, resetOn: [staffSearch] });
+  }), []), { storageKey: "adm_staff", pageSize: 25, resetOn: [staffSearch, dupOnly] });
 
   // Activity types: default order = grouped by Activity Name (same as before)
   const activitiesByName = useMemo(
@@ -546,6 +579,40 @@ export default function AdminUsersPage() {
       const result = await toggleStaffActive(id, instance);
       setStaff((prev) => prev.map((s) => s.id === id ? { ...s, isActive: result.isActive } : s));
     } catch (e) { setStaffError(e instanceof Error ? e.message : "Failed to update staff status."); }
+  };
+
+  // [BTL-2026-11-30] delete one duplicate (deactivates it first if still active)
+  const deleteDuplicate = async (s: StaffAccount, ask = true): Promise<boolean> => {
+    const keep = staffDup.get(s.id);
+    if (!keep) return false;
+    if (ask && !window.confirm(
+      `Delete duplicate login "${s.displayName}" (${s.email}${s.employeeCode ? ", " + s.employeeCode : ""})?\n\n` +
+      `Kept: "${keep.displayName}" (${keep.email}${keep.employeeCode ? ", " + keep.employeeCode : ""}).\n\nThis cannot be undone.`)) return false;
+    try {
+      if (s.isActive) await toggleStaffActive(s.id, instance);
+      await deleteStaffUser(s.id, instance);
+      setStaff((prev) => prev.filter((x) => x.id !== s.id));
+      return true;
+    } catch (e) {
+      setStaffError(`${s.displayName}: ${e instanceof Error ? e.message : "Delete failed."}`);
+      setStaff(await fetchStaffUsers(instance).catch(() => staff));
+      return false;
+    }
+  };
+  const deleteAllDuplicates = async () => {
+    const list = staff.filter((s) => staffDup.has(s.id));
+    if (list.length === 0) return;
+    if (!window.confirm(`Delete ${list.length} duplicate staff login(s)? For each person the best account ` +
+      `(active, with Employee Code) is kept. This cannot be undone.`)) return;
+    setStaffError(null);
+    let ok = 0;
+    for (let i = 0; i < list.length; i++) {
+      setDupBusy(`Deleting ${i + 1}/${list.length}…`);
+      if (await deleteDuplicate(list[i], false)) ok++;
+    }
+    setDupBusy(null);
+    setStaffSuccess(`✓ ${ok} duplicate login${ok === 1 ? "" : "s"} deleted.`);
+    setTimeout(() => setStaffSuccess(null), 5000);
   };
 
   const loadStaffPreview = async () => {
@@ -1277,6 +1344,19 @@ export default function AdminUsersPage() {
             totalCount={staff.length}
           />
 
+          {/* [BTL-2026-11-30] duplicate logins (same e-mail / same name + role) */}
+          {!staffLoading && staffDup.size > 0 && (
+            <div className="admin-dup-bar">
+              <span>⚠ <b>{staffDup.size}</b> duplicate staff login{staffDup.size === 1 ? "" : "s"} found (same e-mail, or same name &amp; role).</span>
+              <button type="button" className={dupOnly ? "admin-save-btn" : "admin-edit-btn"} onClick={() => setDupOnly((v) => !v)}>
+                {dupOnly ? "Show all staff" : "Show duplicates only"}
+              </button>
+              <button type="button" className="admin-dup-del" disabled={!!dupBusy} onClick={deleteAllDuplicates}>
+                {dupBusy ?? `🗑 Delete all ${staffDup.size} duplicate${staffDup.size === 1 ? "" : "s"}`}
+              </button>
+            </div>
+          )}
+
           <Pager page={staffTbl.page} pageSize={staffTbl.pageSize} total={staffTbl.total} onPage={staffTbl.setPage} onPageSize={staffTbl.setPageSize}/>
           <div className="admin-users-table-wrap" id="adm-staff-wrap">
             <table className="admin-users-table">
@@ -1299,8 +1379,10 @@ export default function AdminUsersPage() {
                     {staff.length === 0 ? "No staff accounts yet." : "No staff accounts match your search."}
                   </td></tr>
                 ) : staffTbl.pageRows.map((s) => (
-                  <tr key={s.id}>
-                    <td><span className="admin-user-name">{s.displayName}</span></td>
+                  <tr key={s.id} className={staffDup.has(s.id) ? "admin-row--dup" : undefined}>
+                    <td><span className="admin-user-name">{s.displayName}</span>
+                      {staffDup.has(s.id) && <span className="admin-dup-chip" title={`Duplicate of ${staffDup.get(s.id)!.displayName} (${staffDup.get(s.id)!.email})`}>Duplicate</span>}
+                    </td>
                     <td className="admin-readonly">{s.email}</td>
                     <td className="admin-cell-text">{s.employeeCode ?? "—"}</td>
                     <td><span className={`role-chip role-${s.role.toLowerCase()}`}>{s.role}</span></td>
@@ -1316,6 +1398,11 @@ export default function AdminUsersPage() {
                       </button>
                       <button className="admin-reset-btn"
                         onClick={() => openResetModal(s.id, s.displayName, "staff")}>🔑 Reset</button>
+                      {staffDup.has(s.id) && (
+                        <button className="admin-dup-del" disabled={!!dupBusy}
+                          onClick={async () => { if (await deleteDuplicate(s)) { setStaffSuccess(`Duplicate login ${s.displayName} deleted.`); setTimeout(() => setStaffSuccess(null), 4000); } }}>
+                          🗑 Delete</button>
+                      )}
                     </div></td>
                   </tr>
                 ))}

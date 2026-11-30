@@ -159,6 +159,10 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [cnAwaitingRsm, setCnAwaitingRsm] = useState<CnReportRow[]>([]);
   const [cnAwaitingInvoice, setCnAwaitingInvoice] = useState<CnReportRow[]>([]);
 
+  // [BTL-2026-11-30] Maker edit: Pending + not yet forwarded to the Final Approver, or sent back (NeedsRevision)
+  const canEdit = (p: ProposalResponse) =>
+    p.status === "NeedsRevision" || (p.status === "Pending" && !p.checkedByEmail);
+
   const showToast = (msg: string, ok: boolean) => { setToast({ msg, ok }); setTimeout(() => setToast(null), 3500); };
 
   // ── Load ────────────────────────────────────────────────────────────────────
@@ -582,7 +586,14 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                     <td><StatusPill status={p.status} /></td>
                     <td style={{ fontSize: 11, color: "#6b7280" }}>{fmtDate(p.createdAt)}</td>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <button onClick={() => openModal(p)} className="dd-view-btn">View</button>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <button onClick={() => openModal(p)} className="dd-view-btn">View</button>
+                        {canEdit(p) && (
+                          <button onClick={() => navigate(`/staff-proposal?edit=${p.id}`)} className="dd-view-btn"
+                            title="Edit before the Checker forwards it to the Final Approver"
+                            style={{ background: "#f59e0b", borderColor: "#f59e0b", color: "#fff" }}>✏ Edit</button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -604,6 +615,11 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                 <div style={{ color: "#fff", fontWeight: 700, fontSize: 16 }}>{selected.dealerName} · {selected.month} {(selected as any).year ?? ""}</div>
               </div>
               <StatusPill status={selected.status} />
+              {canEdit(selected) && (
+                <button onClick={() => navigate(`/staff-proposal?edit=${selected.id}`)}
+                  title="Correct a mistake before the Checker forwards it to the Final Approver"
+                  style={{ background: "#f59e0b", color: "#fff", border: "none", borderRadius: 7, padding: "6px 14px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>✏ Edit</button>
+              )}
               <button onClick={closeModal} style={{ background: "rgba(255,255,255,0.12)", border: "none", color: "#fff", borderRadius: 8, width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontSize: 16 }}>✕</button>
             </div>
 
