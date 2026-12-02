@@ -31,6 +31,11 @@ import CnEmailHistory from "../components/CnEmailHistory";
 // ─── Formatters ───────────────────────────────────────────────────────────────
 // [BTL-2026-10-28] no space after ₹ so the amount never splits onto two lines
 const inr     = (v: number) => "₹" + Math.round(v).toLocaleString("en-IN");
+// [BTL-2026-12-02] Post-activity "Submitted" = approved proposal where EVERY activity has
+// Actual Start + Actual End dates (same rule as the backend mail trigger).
+const isPostDone = (p: ProposalResponse) =>
+  p.status === "Approved" && (p.activities?.length ?? 0) > 0 &&
+  p.activities.every((a) => !!a.actualStartDate && !!a.actualEndDate);
 const num     = (v: string | number) => { const n = parseFloat(String(v)); return Number.isFinite(n) ? n : 0; };
 const fmtDate = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -368,7 +373,13 @@ export default function ApproverDashboard() {
   const [bulkDeleting,    setBulkDeleting]    = useState<string | null>(null);
   // single-status view used by the stat cards (click a card = only that status)
   const filterStatus = statusSel.length === 1 ? statusSel[0] : "All";
-  const setFilterStatus = (s: string) => setStatusSel(s === "All" ? [] : [s]);
+  // [BTL-2026-12-02] post-activity view: "" = off, else Submitted / Pending (approved proposals only)
+  const [postSel, setPostSel] = useState<"" | "Submitted" | "Pending">("");
+  const setFilterStatus = (s: string) => { setPostSel(""); setStatusSel(s === "All" ? [] : [s]); };
+  const showPost = (v: "Submitted" | "Pending") => {
+    if (postSel === v) { setPostSel(""); return; }
+    setPostSel(v); setStatusSel(["Approved"]);
+  };
   useEffect(() => {
     fetchDealerStatus(instance).then((rows) => setIsDealerInactive(() => buildInactiveMatcher(rows))).catch(() => {});
   }, [instance]);
@@ -473,8 +484,9 @@ export default function ApproverDashboard() {
     () => ["All", ...Array.from(new Set(proposals.map((p) => p.state).filter(Boolean))).sort()],
     [proposals]
   );
-  const filtered = useMemo(()=>proposals.filter((p)=>{
-    if (statusSel.length && !statusSel.includes(p.status)) return false;
+  // [BTL-2026-12-02] every filter EXCEPT Status — the KPI cards count from this, so they
+  // follow Month / Year / State / Dealer Status / search / dates (each card is itself a status).
+  const scopeFiltered = useMemo(()=>proposals.filter((p)=>{
     if (monthSel.length  && !monthSel.includes(p.month)) return false;
     if (yearSel.length   && !yearSel.includes(String((p as any).year ?? ""))) return false;
     if (stateSel.length  && !stateSel.includes(p.state)) return false;
@@ -497,7 +509,44 @@ export default function ApproverDashboard() {
       return p.dealerName.toLowerCase().includes(q)||p.rsmName.toLowerCase().includes(q)||
             p.location.toLowerCase().includes(q)||(p.tokenNumber??"").toLowerCase().includes(q); }
     return true;
-  }),[proposals,statusSel,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo]);
+  }),[proposals,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo]);
+  const baseFiltered = useMemo(()=>!statusSel.length ? scopeFiltered
+    : scopeFiltered.filter((p)=>statusSel.includes(p.status)),[scopeFiltered,statusSel]);
+  const filtered = useMemo(() => !postSel ? baseFiltered
+    : baseFiltered.filter((p) => p.status === "Approved" && (isPostDone(p) === (postSel === "Submitted"))),
+    [baseFiltered, postSel]);
+  // [BTL-2026-12-02] state-wise + dealer-wise post-activity breakdown (follows the filters above)
+  const postBreakdown = useMemo(() => {
+    const approved = baseFiltered.filter((p) => p.status === "Approved");
+    const states = new Map<string, { done: number; pending: number }>();
+    const dealers = new Map<string, { dealer: string; state: string; done: number; pending: number;
+      actsDone: number; actsTotal: number; lastActual: string }>();
+    for (const p of approved) {
+      const done = isPostDone(p);
+      const st = p.state || "—";
+      const s = states.get(st) ?? { done: 0, pending: 0 };
+      if (done) s.done++; else s.pending++;
+      states.set(st, s);
+      const key = `${st}|${(p.dealerName || "—").trim().toLowerCase()}`;
+      const d = dealers.get(key) ?? { dealer: p.dealerName || "—", state: st, done: 0, pending: 0, actsDone: 0, actsTotal: 0, lastActual: "" };
+      if (done) d.done++; else d.pending++;
+      for (const a of p.activities ?? []) {
+        d.actsTotal++;
+        if (a.actualStartDate && a.actualEndDate) {
+          d.actsDone++;
+          if (a.actualEndDate > d.lastActual) d.lastActual = a.actualEndDate;
+        }
+      }
+      dealers.set(key, d);
+    }
+    const stateRows = Array.from(states.entries()).map(([state, v]) => ({ state, ...v }))
+      .sort((a, b) => b.pending - a.pending || a.state.localeCompare(b.state));
+    const dealerRows = Array.from(dealers.values())
+      .filter((d) => postSel === "Submitted" ? d.done > 0 : postSel === "Pending" ? d.pending > 0 : true)
+      .sort((a, b) => postSel === "Submitted" ? b.done - a.done || a.dealer.localeCompare(b.dealer)
+                                              : b.pending - a.pending || a.dealer.localeCompare(b.dealer));
+    return { stateRows, dealerRows, approved: approved.length };
+  }, [baseFiltered, postSel]);
   // Pending proposals hidden only by the Month / Year selection (shown as a hint)
   const pendingOutsidePeriod = useMemo(() => proposals.filter((p) => p.status === "Pending" && (
     (monthSel.length > 0 && !monthSel.includes(p.month)) ||
@@ -508,12 +557,15 @@ export default function ApproverDashboard() {
   const notifiableFiltered = useMemo(
     ()=>filtered.filter((p)=>p.status==="Approved"&&!p.dealerNotified),[filtered]);
   const stats = useMemo(()=>{
-    const approved=proposals.filter((p)=>p.status==="Approved");
-    return { total:proposals.length, pending:proposals.filter((p)=>p.status==="Pending").length,
-      approved:approved.length, rejected:proposals.filter((p)=>p.status==="Rejected").length,
-      needsRevision:proposals.filter((p)=>p.status==="NeedsRevision").length,
+    const src=scopeFiltered;                               // [BTL-2026-12-02] follows the filters
+    const approved=src.filter((p)=>p.status==="Approved");
+    return { total:src.length, pending:src.filter((p)=>p.status==="Pending").length,
+      approved:approved.length, rejected:src.filter((p)=>p.status==="Rejected").length,
+      needsRevision:src.filter((p)=>p.status==="NeedsRevision").length,
+      postDone:approved.filter(isPostDone).length,
+      postPending:approved.filter((p)=>!isPostDone(p)).length,
       totalBudget:approved.reduce((s,p)=>s+p.totalBudget,0) };
-  },[proposals]);
+  },[scopeFiltered]);
   const editTotals = useMemo(()=>{
     if (!editData) return {totalBudget:0,totalLeadTarget:0,totalRetailTarget:0,cac:0,cpl:0,totalBgauss:0};
     const tb =editData.activities.reduce((s,a)=>s+num(a.budget)+num(a.additionalBudget),0);
@@ -1241,9 +1293,11 @@ export default function ApproverDashboard() {
             <div className={`ap-stats ap-stats--${isAdmin?"admin":"user"}`}>
               <StatCard label="Total" value={stats.total} color="navy" active={filterStatus==="All"} onClick={()=>setFilterStatus("All")}/>
               <StatCard label="Pending review" value={stats.pending} color="amber" active={filterStatus==="Pending"} onClick={()=>setFilterStatus("Pending")}/>
-              <StatCard label="Approved" value={stats.approved} color="green" active={filterStatus==="Approved"} onClick={()=>setFilterStatus("Approved")}/>
+              <StatCard label="Approved" value={stats.approved} color="green" active={filterStatus==="Approved"&&!postSel} onClick={()=>setFilterStatus("Approved")}/>
+              <StatCard label="Post-activity submitted" value={stats.postDone} color="teal" active={postSel==="Submitted"} onClick={()=>showPost("Submitted")}/>
+              <StatCard label="Post-activity pending" value={stats.postPending} color="orange" active={postSel==="Pending"} onClick={()=>showPost("Pending")}/>
               <StatCard label="Rejected" value={stats.rejected} color="red" active={filterStatus==="Rejected"} onClick={()=>setFilterStatus("Rejected")}/>
-              {isAdmin?<StatCard label="Approved budget" value={inr(stats.totalBudget)} color="navy" active={filterStatus==="Approved"} onClick={()=>setFilterStatus("Approved")}/>
+              {isAdmin?<StatCard label="Approved budget" value={inr(stats.totalBudget)} color="navy" active={filterStatus==="Approved"&&!postSel} onClick={()=>setFilterStatus("Approved")}/>
                 :<StatCard label="Needs revision" value={stats.needsRevision} color="orange" active={filterStatus==="NeedsRevision"} onClick={()=>setFilterStatus("NeedsRevision")}/>}
             </div>
             <div className="ap-filters">
@@ -1366,6 +1420,65 @@ export default function ApproverDashboard() {
                     <button onClick={()=>setShowBulkPanel(false)} style={{ background:"transparent",color:"#94a3b8",border:"none",fontSize:13,cursor:"pointer" }}>Cancel</button>
                   </div>
                 )}
+              </div>
+            )}
+            {/* [BTL-2026-12-02] Post-activity: state-wise + dealer-wise (follows Month / Year / State filters) */}
+            {postSel&&(
+              <div className="ap-post">
+                <div className="ap-post-head">
+                  <div>
+                    <strong>📋 Post-activity {postSel.toLowerCase()}</strong>
+                    <span className="ap-post-sub">
+                      {[monthSel.join(", "), yearSel.join(", "), stateSel.length ? stateSel.join(", ") : "All states"].filter(Boolean).join(" · ")}
+                      {" · "}{postBreakdown.approved} approved proposal{postBreakdown.approved!==1?"s":""} · Submitted = actual start + end date filled for every activity
+                    </span>
+                  </div>
+                  <div className="ap-post-switch">
+                    <button className={postSel==="Submitted"?"on":""} onClick={()=>showPost("Submitted")}>✓ Submitted</button>
+                    <button className={postSel==="Pending"?"on":""} onClick={()=>showPost("Pending")}>⏳ Pending</button>
+                    <button onClick={()=>setPostSel("")} title="Close">✕</button>
+                  </div>
+                </div>
+                <div className="ap-post-states">
+                  {postBreakdown.stateRows.length===0&&<span className="ap-post-empty">No approved proposals for these filters.</span>}
+                  {postBreakdown.stateRows.map((s)=>{
+                    const on = stateSel.length===1&&stateSel[0]===s.state;
+                    const tot = s.done + s.pending;
+                    return (
+                      <button key={s.state} className={`ap-post-state${on?" on":""}`}
+                        title={on?"Show all states":`Only ${s.state}`}
+                        onClick={()=>setStateSel(on?[]:[s.state])}>
+                        <span className="nm">{s.state}</span>
+                        <span className="ok">✓ {s.done}</span>
+                        <span className="pd">⏳ {s.pending}</span>
+                        <span className="bar"><i style={{ width:`${tot?Math.round(s.done/tot*100):0}%` }}/></span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="ap-post-tablewrap">
+                  <table className="ap-post-table">
+                    <thead><tr>
+                      <th>Dealer</th><th>State</th>
+                      <th className="c">Submitted</th><th className="c">Pending</th>
+                      <th className="c">Activities done</th><th className="c">Last actual end</th>
+                    </tr></thead>
+                    <tbody>
+                      {postBreakdown.dealerRows.length===0&&(
+                        <tr><td colSpan={6} className="ap-post-empty">No dealers in this view.</td></tr>)}
+                      {postBreakdown.dealerRows.map((d)=>(
+                        <tr key={`${d.state}|${d.dealer}`} onClick={()=>setSearch(d.dealer)} title="Show this dealer's proposals below">
+                          <td className="dl">{d.dealer}</td>
+                          <td>{d.state}</td>
+                          <td className="c"><span className="ap-post-pill ok">{d.done}</span></td>
+                          <td className="c"><span className={`ap-post-pill ${d.pending?"pd":"zero"}`}>{d.pending}</span></td>
+                          <td className="c">{d.actsDone} / {d.actsTotal}</td>
+                          <td className="c">{d.lastActual?`${d.lastActual.slice(8,10)}.${d.lastActual.slice(5,7)}.${d.lastActual.slice(0,4)}`:"—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             )}
             {/* [BTL-2026-10-26c] pending proposals outside the selected Month / Year */}

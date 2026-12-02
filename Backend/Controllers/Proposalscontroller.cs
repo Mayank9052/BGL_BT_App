@@ -230,6 +230,7 @@ public class ProposalsController : ControllerBase
             .Include(p => p.Activities)
                 .ThenInclude(a => a.MediaFiles)
             .OrderByDescending(p => p.CreatedAt)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf: no Proposal×Activity×Media row explosion
             .AsNoTracking()
             .ToListAsync();
 
@@ -245,6 +246,7 @@ public class ProposalsController : ControllerBase
         var proposals = await _db.Proposals
             .Include(p => p.Activities)
                 .ThenInclude(a => a.MediaFiles)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf
             .Where(p => p.SubmittedBy == email)
             .OrderByDescending(p => p.CreatedAt)
             .AsNoTracking()
@@ -264,6 +266,7 @@ public class ProposalsController : ControllerBase
         var proposals = await _db.Proposals
             .Include(p => p.Activities)
                 .ThenInclude(a => a.MediaFiles)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf
             .Where(p => p.DealerName == name)
             .OrderByDescending(p => p.CreatedAt)
             .AsNoTracking()
@@ -689,11 +692,15 @@ public class ProposalsController : ControllerBase
         if (proposal.Status != "Approved")
             return BadRequest(new { message = "Actuals can only be added after approval." });
 
+        // [BTL-2026-12-02] post-activity complete BEFORE this save? (mail only on the first completion)
+        var wasPostDone = IsPostActivityDone(proposal);
+
         // Dealer caller → must own this proposal
         var sub = User.FindFirstValue("sub");
+        Models.User? caller = null;
         if (int.TryParse(sub, out var userId))
         {
-            var caller = await _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
+            caller = await _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
             if (caller is not null && string.Equals(caller.Role, "Dealer", StringComparison.OrdinalIgnoreCase))
             {
                 var mapping = await DealerNameMatcher.FindMappingAsync(_db, caller.DealerName);
@@ -736,6 +743,38 @@ public class ProposalsController : ControllerBase
         }
 
         await _db.SaveChangesAsync();
+
+        // [BTL-2026-12-02] Post-activity just became complete → mail Checker + ApproverEmail2,
+        // Cc / Reply-To the login user who submitted it. Background: a mail failure never blocks the save.
+        if (!wasPostDone && IsPostActivityDone(proposal))
+        {
+            var actorEmail = !string.IsNullOrWhiteSpace(caller?.Email) ? caller!.Email : CurrentUserEmail();
+            var actorName  = !string.IsNullOrWhiteSpace(caller?.DisplayName) ? caller!.DisplayName
+                           : User.FindFirstValue("name") ?? actorEmail;
+            if (caller is not null && string.Equals(caller.Role, "Dealer", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(caller.DealerName) && !actorName.Contains(caller.DealerName, StringComparison.OrdinalIgnoreCase))
+                actorName = $"{actorName} ({caller.DealerName})";
+            var graphToken = GraphToken();
+            var proposalId = proposal.Id;
+
+            _ = Task.Run(async () =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var log = scope.ServiceProvider.GetRequiredService<ILogger<ProposalsController>>();
+                try
+                {
+                    var db   = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var mail = scope.ServiceProvider.GetRequiredService<IEmailService>();
+                    var p = await db.Proposals.AsNoTracking()
+                        .Include(x => x.Activities).ThenInclude(a => a.MediaFiles)
+                        .FirstOrDefaultAsync(x => x.Id == proposalId);
+                    if (p is null) return;
+                    var (sent, err) = await mail.SendPostActivitySubmittedMailAsync(p, actorEmail, actorName, graphToken);
+                    if (!sent) log.LogWarning("Post-activity mail not sent for {Token}: {Err}", p.TokenNumber, err);
+                }
+                catch (Exception ex) { log.LogWarning(ex, "Post-activity mail failed for {Id}", proposalId); }
+            });
+        }
 
         _ = Task.Run(async () =>
         {
@@ -833,6 +872,7 @@ public class ProposalsController : ControllerBase
 
         var proposals = await _db.Proposals
             .Include(p => p.Activities).ThenInclude(a => a.MediaFiles)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf
             .Where(p => matchedNames.Contains(p.DealerName))
             .OrderByDescending(p => p.CreatedAt)
             .AsNoTracking()
@@ -1284,6 +1324,12 @@ public class ProposalsController : ControllerBase
         }
         return own ? null : StatusCode(403, new { message = "You can edit only proposals of your own dealer / team." });
     }
+    // [BTL-2026-12-02] Post-activity "Submitted" = approved proposal where EVERY activity has
+    // Actual Start AND Actual End dates. Same rule as the Approver page KPI cards.
+    private static bool IsPostActivityDone(Proposal p) =>
+        p.Status == "Approved" && p.Activities.Count > 0 &&
+        p.Activities.All(a => a.ActualStartDate.HasValue && a.ActualEndDate.HasValue);
+
     private string CurrentUserEmail() =>
         User.FindFirstValue("preferred_username")
         ?? User.FindFirstValue("email")                 // ← local-login JWT (RSM/TSM/Commando/Dealer)
