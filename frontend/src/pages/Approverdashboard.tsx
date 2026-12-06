@@ -1,4 +1,6 @@
 // src/pages/ApproverDashboard.tsx
+// [BTL-2026-10-28] Proposal table: every header sortable (click ▲ → ▼ → off), pagination via TableTools,
+//                  ₹ amounts never wrap ("₹1,15,000"). Select-all / bulk actions still cover ALL filtered rows.
 import { useState, useMemo, useEffect, useCallback, useRef } from "react";
 import { useMsal } from "@azure/msal-react";
 import { useNavigate } from "react-router-dom";
@@ -8,7 +10,7 @@ import {
   fetchProposals, fetchMyProposals, decideProposal, updateProposal,
   sendBackProposal, updateProposalActuals, uploadActivityMedia,
   getGraphTokenForBulk,
-  forwardProposalToApprover, forwardProposalsBulk, notifyDealer, addActivityMedia,
+  forwardProposalToApprover, notifyDealer, addActivityMedia, deleteProposal, sendForwardSummary, // [BTL-2026-10-26]
   type ActivityResponse, type ActivityMediaResponse, type ProposalResponse,
 } from "../services/proposalService";
 import {
@@ -18,9 +20,17 @@ import {
 import "./ApproverDashboard.css";
 import { fetchDealerUsers } from "../services/dealerAuthService";
 import CnPanel from "../components/CnPanel";
+import { forwardNow, type ForwardSummaryMailResult } from "../services/forwardSummaryService";   // [BTL-2026-10-27e]
+import ForwardSummaryStatus from "../components/ForwardSummaryStatus";
+import MultiSelectDropdown from "../components/MultiSelectDropdown";   // [BTL-2026-10-26c]
+import { fetchDealerStatus, buildInactiveMatcher } from "../services/dealerStatusService";
+import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-10-28]
+import CnAttachments from "../components/CnAttachments";
+import CnEmailHistory from "../components/CnEmailHistory";
 
 // ─── Formatters ───────────────────────────────────────────────────────────────
-const inr     = (v: number) => "₹ " + Math.round(v).toLocaleString("en-IN");
+// [BTL-2026-10-28] no space after ₹ so the amount never splits onto two lines
+const inr     = (v: number) => "₹" + Math.round(v).toLocaleString("en-IN");
 const num     = (v: string | number) => { const n = parseFloat(String(v)); return Number.isFinite(n) ? n : 0; };
 const fmtDate = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -333,6 +343,10 @@ export default function ApproverDashboard() {
   const isFinalApprover = FINAL_APPROVERS.includes(myEmail);
   const isChecker       = isAdmin && CHECKER_EMAILS.includes(myEmail);
   const isForwardOnly   = isAdmin && !isFinalApprover;
+  // ── [BTL-2026-10-26] Delete = Admin role only (not Manager) ──
+  const isSuperAdmin    = user?.role === "Admin";
+  const [deletingId,     setDeletingId]     = useState<string|null>(null);
+  const [summarySending, setSummarySending] = useState(false);
 
   // ── State ──────────────────────────────────────────────────────────────────
   const [proposals,        setProposals]        = useState<ProposalResponse[]>([]);
@@ -342,9 +356,22 @@ export default function ApproverDashboard() {
   const [note,             setNote]             = useState("");
   const [sendBackNote,     setSendBackNote]     = useState("");
   const [showSendBack,     setShowSendBack]     = useState(false);
-  const [filterStatus,     setFilterStatus]     = useState("All");
-  const [filterMonth,      setFilterMonth]      = useState("All");
-  const [filterYear,       setFilterYear]       = useState("All");
+  // ── [BTL-2026-10-26c] multi-select filters (empty = All); Month & Year default to the current month ──
+  const [statusSel,       setStatusSel]       = useState<string[]>([]);
+  const [monthSel,        setMonthSel]        = useState<string[]>([MONTHS[new Date().getMonth()]]);
+  const [yearSel,         setYearSel]         = useState<string[]>([String(CURRENT_YEAR)]);
+  const [stateSel,        setStateSel]        = useState<string[]>([]);
+  const [dealerStatusSel, setDealerStatusSel] = useState<string[]>([]);
+  const [isDealerInactive, setIsDealerInactive] =
+    useState<(code?: string | null, name?: string | null) => boolean>(() => () => false);
+  const [deleteSel,       setDeleteSel]       = useState<Set<string>>(new Set());
+  const [bulkDeleting,    setBulkDeleting]    = useState<string | null>(null);
+  // single-status view used by the stat cards (click a card = only that status)
+  const filterStatus = statusSel.length === 1 ? statusSel[0] : "All";
+  const setFilterStatus = (s: string) => setStatusSel(s === "All" ? [] : [s]);
+  useEffect(() => {
+    fetchDealerStatus(instance).then((rows) => setIsDealerInactive(() => buildInactiveMatcher(rows))).catch(() => {});
+  }, [instance]);
   const [search,           setSearch]           = useState("");
   const [loading,          setLoading]          = useState(true);
   const [fetchError,       setFetchError]       = useState<string|null>(null);
@@ -376,7 +403,8 @@ export default function ApproverDashboard() {
   const [bulkNotifying,     setBulkNotifying]     = useState(false);
   const [bulkForwarding,    setBulkForwarding]    = useState(false);
   const [fwdDateFilter,     setFwdDateFilter]     = useState("");
-  const [submittedDateFilter, setSubmittedDateFilter] = useState(""); // filters by the "Submitted" column date (createdAt)
+  const [submittedFrom, setSubmittedFrom] = useState("");   // [BTL-2026-10-26c] Submitted date range (createdAt)
+  const [submittedTo,   setSubmittedTo]   = useState("");
   const [bulkApproving, setBulkApproving] = useState(false);
   const [bulkNote,      setBulkNote]      = useState("");
   const [showBulkPanel, setShowBulkPanel] = useState(false);
@@ -439,29 +467,42 @@ export default function ApproverDashboard() {
   }, [proposals]);
 
   // ── Computed ───────────────────────────────────────────────────────────────
-  const months   = useMemo(()=>["All",...Array.from(new Set(proposals.map((p)=>p.month)))],[proposals]);
-  const years    = useMemo(()=>["All",...Array.from(new Set(proposals.map((p)=>(p as any).year).filter(Boolean))).sort()],[proposals]);
+  const months   = useMemo(()=>{ const s=new Set(proposals.map(p=>p.month).filter(Boolean)); s.add(MONTHS[new Date().getMonth()]); return MONTHS.filter(m=>s.has(m)); },[proposals]);
+  const years    = useMemo(()=>Array.from(new Set([...proposals.map(p=>String((p as any).year ?? "")).filter(Boolean), String(CURRENT_YEAR)])).sort(),[proposals]);
+  const statesList = useMemo(
+    () => ["All", ...Array.from(new Set(proposals.map((p) => p.state).filter(Boolean))).sort()],
+    [proposals]
+  );
   const filtered = useMemo(()=>proposals.filter((p)=>{
-    if (filterStatus!=="All"&&p.status!==filterStatus) return false;
-    if (filterMonth!=="All"&&p.month!==filterMonth) return false;
-    if (filterYear!=="All"&&(p as any).year!==filterYear) return false;
+    if (statusSel.length && !statusSel.includes(p.status)) return false;
+    if (monthSel.length  && !monthSel.includes(p.month)) return false;
+    if (yearSel.length   && !yearSel.includes(String((p as any).year ?? ""))) return false;
+    if (stateSel.length  && !stateSel.includes(p.state)) return false;
+    if (dealerStatusSel.length) {
+      const st = isDealerInactive((p as any).dealerCode, p.dealerName) ? "Inactive" : "Active";
+      if (!dealerStatusSel.includes(st)) return false;
+    }
     if (fwdDateFilter) {
       if (!p.checkedAt) return false;
-      const checkedDate = isoDate(new Date(p.checkedAt));
-      if (checkedDate !== fwdDateFilter) return false;
+      if (isoDate(new Date(p.checkedAt)) !== fwdDateFilter) return false;
     }
-    // Filters by the date shown in the "Submitted" column (p.createdAt),
-    // independent of when a Checker later forwarded it.
-    if (submittedDateFilter) {
+    // Submitted column (createdAt) — From / To, inclusive
+    if (submittedFrom || submittedTo) {
       if (!p.createdAt) return false;
-      const submittedDate = isoDate(new Date(p.createdAt));
-      if (submittedDate !== submittedDateFilter) return false;
+      const d = isoDate(new Date(p.createdAt));
+      if (submittedFrom && d < submittedFrom) return false;
+      if (submittedTo   && d > submittedTo)   return false;
     }
     if (search){ const q=search.toLowerCase();
       return p.dealerName.toLowerCase().includes(q)||p.rsmName.toLowerCase().includes(q)||
             p.location.toLowerCase().includes(q)||(p.tokenNumber??"").toLowerCase().includes(q); }
     return true;
-  }),[proposals,filterStatus,filterMonth,filterYear,search,fwdDateFilter,submittedDateFilter]);
+  }),[proposals,statusSel,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo]);
+  // Pending proposals hidden only by the Month / Year selection (shown as a hint)
+  const pendingOutsidePeriod = useMemo(() => proposals.filter((p) => p.status === "Pending" && (
+    (monthSel.length > 0 && !monthSel.includes(p.month)) ||
+    (yearSel.length  > 0 && !yearSel.includes(String((p as any).year ?? ""))))).length,
+    [proposals, monthSel, yearSel]);
   const pendingFiltered = useMemo(()=>filtered.filter((p)=>p.status==="Pending"),[filtered]);
   // Approved AND not yet notified — the only rows the Checker can bulk-notify
   const notifiableFiltered = useMemo(
@@ -929,6 +970,102 @@ export default function ApproverDashboard() {
     finally { setBudgetAddLoading(false); }
   };
 
+  // ── [BTL-2026-10-26] Admin: permanently delete a proposal (typed-token confirmation) ──
+  const handleDeleteProposal = async (p: ProposalResponse) => {
+    if (!isSuperAdmin || deletingId) return;
+    const token = p.tokenNumber ?? p.id.slice(-6);
+    const extra = p.status === "Approved"
+      ? "\n\n⚠ This proposal is APPROVED — its post-activity data, photos, invoices and approval history will also be deleted."
+      : "";
+    const typed = window.prompt(
+      `Delete proposal ${token} — ${p.dealerName} (${p.month} ${p.year})?${extra}\n\nThis cannot be undone. Type the token number to confirm:`);
+    if (typed === null) return;
+    if (typed.trim() !== token) { showToast("Token did not match — nothing was deleted.", false); return; }
+    setDeletingId(p.id);
+    try {
+      await deleteProposal(p.id, instance);
+      setProposals(prev => prev.filter(x => x.id !== p.id));
+      setSelectedIds(prev => { const n = new Set(prev); n.delete(p.id); return n; });
+      setNotifySelectedIds(prev => { const n = new Set(prev); n.delete(p.id); return n; });
+      if (selected?.id === p.id) closeModal();
+      showToast(`Proposal ${token} deleted.`, true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Delete failed.", false);
+    } finally { setDeletingId(null); }
+  };
+
+  // ── [BTL-2026-10-26] Checker: ONE summary mail to the Final Approver (individual forward mails are off) ──
+  const forwardedPendingCount = proposals.filter(p => p.checkedByEmail && p.status === "Pending").length;
+  const handleSendForwardSummary = async () => {
+    if (summarySending) return;
+    if (!window.confirm(`Send ONE summary mail to the Final Approver covering ${forwardedPendingCount} forwarded proposal(s)?`)) return;
+    setSummarySending(true);
+    try {
+      const r = await sendForwardSummary(instance);
+      showToast(`Summary sent to Final Approver — ${r.proposals} proposal(s).`, true);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "Summary mail failed.", false);
+    } finally { setSummarySending(false); }
+  };
+
+  // ── [BTL-2026-10-26c] Admin: delete many proposals (type DELETE to confirm) ──
+  const handleBulkDelete = async () => {
+    if (!isSuperAdmin || bulkDeleting || deleteSel.size === 0) return;
+    const list = proposals.filter((p) => deleteSel.has(p.id));
+    const approvedCount = list.filter((p) => p.status === "Approved").length;
+    const typed = window.prompt(
+      `Permanently delete ${list.length} proposal(s)?` +
+      (approvedCount ? `\n\n⚠ ${approvedCount} of them are APPROVED — their post-activity data, photos, invoices and approval history will also be deleted.` : "") +
+      "\n\nThis cannot be undone. Type DELETE to confirm:");
+    if (typed === null) return;
+    if (typed.trim().toUpperCase() !== "DELETE") { showToast("Not confirmed — nothing was deleted.", false); return; }
+    let ok = 0; const failed: string[] = [];
+    for (let i = 0; i < list.length; i++) {
+      const p = list[i];
+      setBulkDeleting(`Deleting ${i + 1}/${list.length}…`);
+      try {
+        await deleteProposal(p.id, instance);
+        ok++;
+        setProposals((prev) => prev.filter((x) => x.id !== p.id));
+        setSelectedIds((prev) => { const n = new Set(prev); n.delete(p.id); return n; });
+        setNotifySelectedIds((prev) => { const n = new Set(prev); n.delete(p.id); return n; });
+      } catch (err) {
+        failed.push(`${p.tokenNumber ?? p.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    setDeleteSel(new Set()); setBulkDeleting(null);
+    if (selected && list.some((p) => p.id === selected.id)) closeModal();
+    showToast(failed.length ? `${ok} deleted, ${failed.length} failed — see browser console.` : `✓ ${ok} proposal${ok !== 1 ? "s" : ""} deleted.`, failed.length === 0);
+    if (failed.length) console.warn("[BULK-DELETE] failures:\n" + failed.join("\n"));
+  };
+
+  // ── [BTL-2026-10-28] sorting (every header) + pagination ──
+  // Click a header: ▲ ascending → ▼ descending → back to normal order.
+  // Page goes back to 1 whenever a filter or the search changes.
+  const apGetters = useMemo(() => ({
+    token:      (p: ProposalResponse) => p.tokenNumber ?? "",
+    submitted:  (p: ProposalResponse) => p.createdAt ?? "",
+    vendor:     (p: ProposalResponse) => p.vendorName ?? "",
+    rsm:        (p: ProposalResponse) => p.rsmName ?? "",
+    dealer:     (p: ProposalResponse) => p.dealerName ?? "",
+    month:      (p: ProposalResponse) => MONTHS.indexOf(p.month),
+    year:       (p: ProposalResponse) => Number((p as any).year) || 0,
+    activities: (p: ProposalResponse) => p.activities.length,
+    budget:     (p: ProposalResponse) => p.totalBudget,
+    lead:       (p: ProposalResponse) => p.totalLeadTarget,
+    retail:     (p: ProposalResponse) => p.totalRetailTarget,
+    cac:        (p: ProposalResponse) => p.cac,
+    cpl:        (p: ProposalResponse) => p.cpl,
+    dealerReq:  (p: ProposalResponse) => ((p as any).dealerSentBack ? 1 : 0),
+    status:     (p: ProposalResponse) => (p.status === "NeedsRevision" ? "Needs revision" : p.status),
+  }), []);
+  const tbl = useSortPage(filtered, apGetters, {
+    storageKey: "approver", pageSize: 25,
+    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter],
+  });
+  const sp = { sortKey: tbl.sortKey, sortDir: tbl.sortDir, onSort: tbl.onSort };
+
+  const [lastForwardMail, setLastForwardMail] = useState<ForwardSummaryMailResult | null>(null);   // [BTL-2026-10-27e]
   const toggleActuals=(activityId:string)=>
     setOpenActualsId((prev)=>prev===activityId?null:activityId);
   const forwardablePending  = pendingFiltered.filter(p=>!p.checkedByEmail);
@@ -1063,6 +1200,7 @@ export default function ApproverDashboard() {
   };
 
   const activityNameOptions=activityGroups.map((g)=>g.activityName);
+  const NOWRAP = { whiteSpace: "nowrap" as const };   // [BTL-2026-10-28] ₹ cells never wrap
 
   return (
     <div className="ap-page">
@@ -1110,25 +1248,31 @@ export default function ApproverDashboard() {
             </div>
             <div className="ap-filters">
               <input className="ap-search" placeholder="Search dealer, RSM, location, token…" value={search} onChange={(e)=>setSearch(e.target.value)}/>
-              <select className="ap-select" value={filterStatus} onChange={(e)=>setFilterStatus(e.target.value)}>
-                {["All","Pending","Approved","Rejected","NeedsRevision"].map((s)=>(
-                  <option key={s} value={s}>{s==="All"?"All statuses":s==="NeedsRevision"?"Needs revision":s}</option>
-                ))}
-              </select>
-              <select className="ap-select" value={filterMonth} onChange={(e)=>setFilterMonth(e.target.value)}>
-                {months.map((m)=><option key={m} value={m}>{m==="All"?"All months":m}</option>)}
-              </select>
-              <select className="ap-select" value={filterYear} onChange={(e)=>setFilterYear(e.target.value)}>
-                {years.map((y)=><option key={y} value={y}>{y==="All"?"All years":y}</option>)}
-              </select>
+              {/* [BTL-2026-10-26c] multi-select filters */}
+              <MultiSelectDropdown label="Statuses" options={["Pending","Approved","Rejected","NeedsRevision"]} value={statusSel} onChange={setStatusSel} width={150}/>
+              <MultiSelectDropdown label="Months" options={months} value={monthSel} onChange={setMonthSel} width={150}/>
+              <MultiSelectDropdown label="Years" options={years} value={yearSel} onChange={setYearSel} width={120}/>
+              <MultiSelectDropdown label="States" options={statesList.filter(s=>s!=="All")} value={stateSel} onChange={setStateSel} width={160}/>
+              <MultiSelectDropdown label="Dealer Status" options={["Active","Inactive"]} value={dealerStatusSel} onChange={setDealerStatusSel} width={150}/>
               <button className="ap-refresh-btn" onClick={loadProposals}>↻ Refresh</button>
+              {isChecker&&(
+                <button type="button" onClick={handleSendForwardSummary} disabled={summarySending||forwardedPendingCount===0}
+                  title="Send ONE summary mail to the Final Approver for all forwarded proposals pending approval"
+                  style={{ height:32,padding:"0 12px",background:forwardedPendingCount?"#1e3a5f":"#cbd5e1",color:"#fff",border:"none",
+                    borderRadius:6,fontSize:12,fontWeight:700,cursor:summarySending||!forwardedPendingCount?"not-allowed":"pointer" }}>
+                  {summarySending?"Sending…":`📤 Send summary to Final Approver (${forwardedPendingCount})`}
+                </button>
+              )}
               <div style={{ display:"flex",alignItems:"center",gap:6 }}>
-                <label style={{ fontSize:12,color:"#64748b",fontWeight:600 }}>Submitted Date:</label>
-                <input type="date" value={submittedDateFilter}
-                  onChange={e=>setSubmittedDateFilter(e.target.value)}
-                  style={{ height:32,padding:"0 8px",border:"1px solid #e2e8f0",borderRadius:6,fontSize:12 }}
-                  title="Filter proposals by the date shown in the Submitted column (when the RSM submitted it)"/>
-                {submittedDateFilter&&<button onClick={()=>setSubmittedDateFilter("")}
+                <label style={{ fontSize:12,color:"#64748b",fontWeight:600 }}>Submitted:</label>
+                <input type="date" value={submittedFrom} max={submittedTo||undefined} style={{ height:32,padding:"0 8px",border:"1px solid #e2e8f0",borderRadius:6,fontSize:12 }}
+                  title="Submitted FROM (date the RSM submitted). Picking a date clears the Month / Year filter."
+                  onChange={e=>{ setSubmittedFrom(e.target.value); if (e.target.value) { setMonthSel([]); setYearSel([]); } }}/>
+                <span style={{ fontSize:12,color:"#64748b" }}>to</span>
+                <input type="date" value={submittedTo} min={submittedFrom||undefined} style={{ height:32,padding:"0 8px",border:"1px solid #e2e8f0",borderRadius:6,fontSize:12 }}
+                  title="Submitted TO (inclusive)"
+                  onChange={e=>{ setSubmittedTo(e.target.value); if (e.target.value) { setMonthSel([]); setYearSel([]); } }}/>
+                {(submittedFrom||submittedTo)&&<button onClick={()=>{setSubmittedFrom("");setSubmittedTo("");}}
                   style={{ background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:12 }}>✕</button>}
               </div>
               <div style={{ display:"flex",alignItems:"center",gap:6 }}>
@@ -1141,21 +1285,27 @@ export default function ApproverDashboard() {
                   style={{ background:"none",border:"none",color:"#64748b",cursor:"pointer",fontSize:12 }}>✕</button>}
               </div>
             </div>
+            {/* [BTL-2026-10-27e] was the summary mailed? + send anything still waiting */}
+            {isAdmin&&!isFinalApprover&&<ForwardSummaryStatus instance={instance} refreshKey={proposals} lastMail={lastForwardMail}/>}
             {isAdmin&&!isFinalApprover&&selectedIds.size>0&&(
               <div style={{ background:"#1e3a5f",borderRadius:10,padding:"12px 18px",marginBottom:12,display:"flex",alignItems:"center",gap:14,flexWrap:"wrap" }}>
                 <span style={{ color:"#e2e8f0",fontSize:13,fontWeight:600 }}>{selectedIds.size} proposal{selectedIds.size>1?"s":""} selected</span>
-                <span style={{ color:"#93c5fd",fontSize:11 }}>📧 Final Approver receives 1 digest email at midnight</span>
+                <span style={{ color:"#93c5fd",fontSize:11 }}>📧 ONE state-wise summary mail goes to the Final Approver immediately (copy to you)</span>
                 <button disabled={bulkForwarding} onClick={async()=>{
                   setBulkForwarding(true);
                   try {
-                    const result = await forwardProposalsBulk(Array.from(selectedIds), instance);
+                    // [BTL-2026-10-27e] forward + state-wise summary mail NOW (no midnight digest)
+                    const result = await forwardNow(Array.from(selectedIds), instance);
                     setSelectedIds(new Set());
+                    setLastForwardMail(result.mail);
+                    const m = result.mail;
                     showToast(
-                      `✓ ${result.forwarded} proposal${result.forwarded>1?"s":""} queued for daily digest.` +
-                      (result.failed>0 ? ` ${result.failed} failed.` : "") +
-                      ` Final Approver will receive ONE summary email at midnight.`,
-                      result.failed === 0
-                    );
+                      `✓ ${result.forwarded} proposal${result.forwarded===1?"":"s"} forwarded` +
+                      (result.failed>0 ? ` · ${result.failed} failed` : "") +
+                      (result.skipped>0 ? ` · ${result.skipped} already forwarded` : "") +
+                      (m ? (m.sent ? ` · summary mailed to ${m.to.join(", ")}` : " · ⚠ summary mail NOT sent — see banner") : ""),
+                      result.failed===0 && (!m || m.sent));
+                    if (result.failedDetails?.length) console.warn("[FORWARD-NOW] failures", result.failedDetails);
                     loadProposals();
                   } catch(err) {
                     showToast(err instanceof Error ? err.message : "Bulk forward failed.", false);
@@ -1218,6 +1368,31 @@ export default function ApproverDashboard() {
                 )}
               </div>
             )}
+            {/* [BTL-2026-10-26c] pending proposals outside the selected Month / Year */}
+            {pendingOutsidePeriod>0&&(monthSel.length>0||yearSel.length>0)&&(
+              <div style={{ background:"#fffbeb",border:"1px solid #fde68a",borderRadius:8,padding:"8px 14px",marginBottom:10,
+                fontSize:12,color:"#92400e",display:"flex",alignItems:"center",gap:10,flexWrap:"wrap" }}>
+                ⚠ {pendingOutsidePeriod} pending proposal{pendingOutsidePeriod!==1?"s":""} from other months / years {pendingOutsidePeriod!==1?"are":"is"} hidden by the Month / Year filter.
+                <button onClick={()=>{setMonthSel([]);setYearSel([]);}}
+                  style={{ background:"#f59e0b",color:"#fff",border:"none",borderRadius:6,padding:"4px 12px",fontSize:11,fontWeight:700,cursor:"pointer" }}>
+                  Show all months</button>
+              </div>
+            )}
+            {/* [BTL-2026-10-26c] Admin bulk delete */}
+            {isSuperAdmin&&deleteSel.size>0&&(
+              <div style={{ background:"#7f1d1d",borderRadius:10,padding:"12px 18px",marginBottom:12,display:"flex",alignItems:"center",gap:14,flexWrap:"wrap" }}>
+                <span style={{ color:"#fee2e2",fontSize:13,fontWeight:700 }}>🗑 {deleteSel.size} proposal{deleteSel.size>1?"s":""} selected for deletion</span>
+                <button onClick={handleBulkDelete} disabled={!!bulkDeleting}
+                  style={{ background:"#fff",color:"#991b1b",border:"none",borderRadius:7,padding:"8px 18px",fontWeight:800,fontSize:13,
+                    cursor:bulkDeleting?"wait":"pointer",opacity:bulkDeleting?0.7:1 }}>
+                  {bulkDeleting ?? `Delete ${deleteSel.size} permanently`}
+                </button>
+                <button onClick={()=>setDeleteSel(new Set())} disabled={!!bulkDeleting}
+                  style={{ background:"rgba(255,255,255,0.12)",color:"#fee2e2",border:"1px solid rgba(255,255,255,0.25)",borderRadius:7,padding:"8px 14px",fontSize:13,cursor:"pointer" }}>✕ Clear</button>
+              </div>
+            )}
+            {/* [BTL-2026-10-28] pager (top) */}
+            <Pager page={tbl.page} pageSize={tbl.pageSize} total={tbl.total} onPage={tbl.setPage} onPageSize={tbl.setPageSize}/>
             <div className="ap-table-wrap">
               <table className="ap-table">
                 <thead><tr>
@@ -1248,17 +1423,35 @@ export default function ApproverDashboard() {
                       </div>
                     </th>
                   )}
-                  <th>Action</th><th>Token</th><th>Submitted</th><th>Vendor</th>
-                    {isAdmin&&<th>RSM / TSM</th>}
-                  <th>Dealer &amp; location</th><th>Month</th><th>Year</th><th>Activities</th>
-                  <th className="ap-num">Budget</th><th className="ap-num">Lead</th><th className="ap-num">Retail</th>
-                  <th className="ap-num">CAC</th><th className="ap-num">CPL</th>
-                  {isAdmin&&<th>Dealer Req.</th>}
-                  <th>Status</th>
+                  {isSuperAdmin&&(
+                    <th style={{ width:40,textAlign:"center",padding:"8px 6px" }} title="Select proposals to delete (Admin)">
+                      <input type="checkbox" checked={filtered.length>0&&filtered.every(p=>deleteSel.has(p.id))}
+                        onChange={(e)=>setDeleteSel(e.target.checked?new Set(filtered.map(p=>p.id)):new Set())}
+                        style={{ width:15,height:15,cursor:"pointer",accentColor:"#dc2626" }}/>
+                      <div style={{ fontSize:9,color:"#dc2626" }}>🗑 all</div>
+                    </th>
+                  )}
+                  {/* [BTL-2026-10-28] sortable headers */}
+                  <th>Action</th>
+                  <SortTh k="token"      label="Token"             {...sp}/>
+                  <SortTh k="submitted"  label="Submitted"         {...sp}/>
+                  <SortTh k="vendor"     label="Vendor"            {...sp}/>
+                  {isAdmin&&<SortTh k="rsm" label="RSM / TSM"      {...sp}/>}
+                  <SortTh k="dealer"     label="Dealer & location" {...sp}/>
+                  <SortTh k="month"      label="Month"             {...sp}/>
+                  <SortTh k="year"       label="Year"              {...sp}/>
+                  <SortTh k="activities" label="Activities"        {...sp}/>
+                  <SortTh k="budget"     label="Budget" align="right" className="ap-num" {...sp}/>
+                  <SortTh k="lead"       label="Lead"   align="right" className="ap-num" {...sp}/>
+                  <SortTh k="retail"     label="Retail" align="right" className="ap-num" {...sp}/>
+                  <SortTh k="cac"        label="CAC"    align="right" className="ap-num" {...sp}/>
+                  <SortTh k="cpl"        label="CPL"    align="right" className="ap-num" {...sp}/>
+                  {isAdmin&&<SortTh k="dealerReq" label="Dealer Req." {...sp}/>}
+                  <SortTh k="status"     label="Status"            {...sp}/>
                 </tr></thead>
                 <tbody>
-                  {filtered.length===0&&(<tr><td colSpan={isAdmin?(isChecker?17:16):12} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
-                  {filtered.map((p)=>{
+                  {filtered.length===0&&(<tr><td colSpan={(isAdmin?(isChecker?17:16):12)+(isSuperAdmin?1:0)} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
+                  {tbl.pageRows.map((p)=>{
                     const isPending=p.status==="Pending"; const isChecked=selectedIds.has(p.id);
                     return (
                       <tr key={p.id}
@@ -1311,10 +1504,27 @@ export default function ApproverDashboard() {
                             )}
                           </td>
                         )}
-                        <td onClick={(e)=>e.stopPropagation()}>
+                        {isSuperAdmin&&(
+                          <td style={{ textAlign:"center",padding:"8px 6px" }} onClick={(e)=>e.stopPropagation()}>
+                            <input type="checkbox" checked={deleteSel.has(p.id)} title="Select to delete"
+                              onChange={()=>setDeleteSel(prev=>{ const n=new Set(prev); n.has(p.id)?n.delete(p.id):n.add(p.id); return n; })}
+                              style={{ width:15,height:15,cursor:"pointer",accentColor:"#dc2626" }}/>
+                          </td>
+                        )}
+                        {/* [BTL-2026-10-27] Review / View / Delete = icon buttons; meaning shows on hover */}
+                        <td className="ap-action-cell" onClick={(e)=>e.stopPropagation()}>
+                          <div className="ap-action-group">
                           {!isAdmin && p.status==="NeedsRevision"
-                            ? <button className="ap-review-btn" style={{background:"#f59e0b",color:"#fff",fontWeight:700}} onClick={()=>{ window.location.href=`/rsm-form?edit=${p.id}`; }}>✏ Edit</button>
-                            : <button className="ap-review-btn" onClick={()=>openModal(p)}>{isAdmin?(isPending||p.status==="NeedsRevision"?"Review":"View"):"View"}</button>}
+                            ? <button type="button" className="ap-review-btn ap-icon-btn" style={{background:"#f59e0b",color:"#fff",fontWeight:700}} onClick={()=>{ window.location.href=`/rsm-form?edit=${p.id}`; }} aria-label="✏ Edit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg><span className="ap-tip" role="tooltip">✏ Edit</span></button>
+                            : <button type="button" className="ap-review-btn ap-icon-btn" onClick={()=>openModal(p)} aria-label={String(isAdmin?(isPending||p.status==="NeedsRevision"?"Review":"View"):"View")}>{/review/i.test(String(isAdmin?(isPending||p.status==="NeedsRevision"?"Review":"View"):"View")) ? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M9 11l3 3 8-8"/><path d="M20 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg> : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>}<span className="ap-tip" role="tooltip">{isAdmin?(isPending||p.status==="NeedsRevision"?"Review":"View"):"View"}</span></button>}
+                          {isSuperAdmin&&(
+                            <button type="button" className="ap-icon-btn ap-icon-btn--danger" aria-label="Delete proposal"
+                              disabled={deletingId===p.id} onClick={()=>handleDeleteProposal(p)}>
+                              {deletingId===p.id ? <span className="ap-spin-sm"/> : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg>}
+                              <span className="ap-tip" role="tooltip">Delete proposal (Admin)</span>
+                            </button>
+                          )}
+                          </div>
                         </td>
                         <td><span className="ap-id-chip">{p.tokenNumber??p.id.split("-").slice(-1)[0]}</span></td>
                         <td><span className="ap-cell-p">{fmtDate(p.createdAt)}</span>{isAdmin&&<span className="ap-cell-m">{p.submittedByDisplayName??p.submittedBy}</span>}</td>
@@ -1323,12 +1533,12 @@ export default function ApproverDashboard() {
                         <td><span className="ap-cell-p">{p.dealerName}</span><span className="ap-cell-m">{p.location}, {p.state}</span></td>
                         <td>{p.month}</td><td>{p.year}</td>
                         <td>{p.activities.slice(0,2).map((a,i)=><span key={i} className="ap-act-chip">{a.activityType}</span>)}{p.activities.length>2&&<span className="ap-act-chip ap-act-chip--more">+{p.activities.length-2}</span>}</td>
-                        <td className="ap-num ap-bold">{inr(p.totalBudget)}</td>
+                        <td className="ap-num ap-bold" style={NOWRAP}>{inr(p.totalBudget)}</td>
                         <td className="ap-num">{p.totalLeadTarget}</td>
                         <td className="ap-num">{p.totalRetailTarget}</td>
-                        <td className="ap-num">{inr(p.cac)}</td>
-                        <td className="ap-num">{inr(p.cpl)}</td>
-                        {isAdmin&&<td>{dealerSentBack(p)?<span style={{ fontSize:11,color:"#92400e",background:"#fef9c3",padding:"2px 8px",borderRadius:10,fontWeight:600,cursor:"pointer" }} onClick={(e)=>{ e.stopPropagation(); openModal(p); }}>↩ View request</span>:<span style={{ color:"#cbd5e1",fontSize:11 }}>—</span>}</td>}
+                        <td className="ap-num" style={NOWRAP}>{inr(p.cac)}</td>
+                        <td className="ap-num" style={NOWRAP}>{inr(p.cpl)}</td>
+                        {isAdmin&&<td>{dealerSentBack(p)?<span style={{ fontSize:11,color:"#92400e",background:"#fef9c3",padding:"2px 8px",borderRadius:10,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap" }} onClick={(e)=>{ e.stopPropagation(); openModal(p); }}>↩ View request</span>:<span style={{ color:"#cbd5e1",fontSize:11 }}>—</span>}</td>}
                         <td><span className={statusClass(p.status)}>{p.status==="NeedsRevision"?"Needs revision":p.status}</span></td>
                       </tr>
                     );
@@ -1336,6 +1546,8 @@ export default function ApproverDashboard() {
                 </tbody>
               </table>
             </div>
+            {/* [BTL-2026-10-28] pager (bottom) */}
+            {tbl.total > tbl.pageSize && <Pager page={tbl.page} pageSize={tbl.pageSize} total={tbl.total} onPage={tbl.setPage} onPageSize={tbl.setPageSize} scrollTo=".ap-table-wrap"/>}
           </>
         )}
       </main>
@@ -1362,6 +1574,10 @@ export default function ApproverDashboard() {
             <div style={{ display:"flex",alignItems:"center",gap:8,flexShrink:0 }}>
               {isAdmin&&selected.status==="Pending"&&!isEditing&&<button onClick={()=>setIsEditing(true)} style={{ background:"rgba(255,255,255,0.12)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer",fontWeight:600 }}>✏ Edit</button>}
               {isEditing&&<button onClick={()=>{ setEditData(toEditable(selected)); setIsEditing(false); }} style={{ background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.15)",color:"#94a3b8",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer" }}>✕ Cancel edit</button>}
+              {isSuperAdmin&&<button onClick={()=>handleDeleteProposal(selected)} disabled={deletingId===selected.id}
+                style={{ background:"#dc2626",border:"1px solid #ef4444",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,
+                  cursor:deletingId===selected.id?"wait":"pointer",fontWeight:700 }}>
+                {deletingId===selected.id?"Deleting…":"🗑 Delete"}</button>}
               <button onClick={closeModal} style={{ background:"rgba(255,255,255,0.1)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer",fontWeight:600 }}>✕ Close</button>
             </div>
           </div>
@@ -1516,7 +1732,7 @@ export default function ApproverDashboard() {
                             <td style={{ padding:"8px",textAlign:"right" }}><input type="number" min={0} style={{ width:88,textAlign:"right",border:"1px solid #d1d5db",borderRadius:6,padding:"5px 6px",fontSize:12,outline:"none" }} value={(a as EditActivity).additionalBudget} onChange={(e)=>setAF(i,"additionalBudget",e.target.value)}/></td>
                             <td style={{ padding:"8px",textAlign:"center" }}><select style={{ border:"1px solid #d1d5db",borderRadius:6,padding:"5px 8px",fontSize:12,outline:"none",background:"#fff",width:80 }} value={(a as EditActivity).bgaussShare} onChange={(e)=>setAF(i,"bgaussShare",e.target.value)}>{BGAUSS_OPTS.map(o=><option key={o} value={o}>{o}%</option>)}</select></td>
                             <td style={{ padding:"8px",textAlign:"right" }}><div style={{ fontSize:12,fontWeight:600,color:"#1e40af",background:"#eff6ff",border:"1px solid #bfdbfe",borderRadius:6,padding:"5px 8px",whiteSpace:"nowrap" }}>{inr(Math.round((num((a as EditActivity).budget)+num((a as EditActivity).additionalBudget))*(num((a as EditActivity).bgaussShare||"100")/100)))}</div></td>
-                            <td style={{ padding:"8px",textAlign:"right",fontWeight:700,color:"#0a2540",paddingTop:14 }}>{inr(num((a as EditActivity).budget)+num((a as EditActivity).additionalBudget))}</td>
+                            <td style={{ padding:"8px",textAlign:"right",fontWeight:700,color:"#0a2540",paddingTop:14,whiteSpace:"nowrap" }}>{inr(num((a as EditActivity).budget)+num((a as EditActivity).additionalBudget))}</td>
                             <td style={{ padding:"8px",textAlign:"center",paddingTop:14 }}><button onClick={()=>removeRow(i)} disabled={editData.activities.length===1} style={{ background:"#fee2e2",border:"none",color:"#991b1b",width:24,height:24,borderRadius:"50%",cursor:"pointer",fontWeight:700,fontSize:14,display:"flex",alignItems:"center",justifyContent:"center",margin:"0 auto" }}>×</button></td>
                           </tr>,
                           <tr key={`media-${i}`} style={{ background:i%2===0?"#fff":"#f8fafc",borderBottom:"2px solid #f1f5f9" }}>
@@ -1549,8 +1765,8 @@ export default function ApproverDashboard() {
                             <td style={{ padding:"8px 10px",textAlign:"center",fontSize:12 }}>{(a as any).salesPercent?`${(a as any).salesPercent}%`:<span style={{ color:"#cbd5e1" }}>—</span>}</td>
                             <td style={{ padding:"8px 10px",textAlign:"right" }}>{(a as ActivityResponse).retailTarget}</td>
                             <td style={{ padding:"8px 10px",color:"#475569",fontSize:12 }}>{fmtDate((a as ActivityResponse).startDate)} → {fmtDate((a as ActivityResponse).endDate)}</td>
-                            <td style={{ padding:"8px 10px",textAlign:"right" }}>{inr((a as ActivityResponse).budget)}</td>
-                            <td style={{ padding:"8px 10px",textAlign:"right",color:showBudgetAddPanel?"#f59e0b":"#6b7280",fontWeight:showBudgetAddPanel?700:400 }}>
+                            <td style={{ padding:"8px 10px",textAlign:"right",whiteSpace:"nowrap" }}>{inr((a as ActivityResponse).budget)}</td>
+                            <td style={{ padding:"8px 10px",textAlign:"right",whiteSpace:"nowrap",color:showBudgetAddPanel?"#f59e0b":"#6b7280",fontWeight:showBudgetAddPanel?700:400 }}>
                               {(()=>{
                                 const lv=liveAdd((a as ActivityResponse).id,(a as ActivityResponse).additionalBudget);
                                 const saved=(a as ActivityResponse).additionalBudget;
@@ -1565,10 +1781,10 @@ export default function ApproverDashboard() {
                               })()}
                             </td>
                             <td style={{ padding:"8px 10px",textAlign:"center" }}><span style={{ fontSize:11,fontWeight:600,background:"#eff6ff",color:"#1e40af",padding:"2px 8px",borderRadius:4 }}>{(a as ActivityResponse).bgaussShare>0?`${(a as ActivityResponse).bgaussShare}%`:"100%"}</span></td>
-                            <td style={{ padding:"8px 10px",textAlign:"right",color:"#1e40af",fontWeight:600,fontSize:12 }}>
+                            <td style={{ padding:"8px 10px",textAlign:"right",color:"#1e40af",fontWeight:600,fontSize:12,whiteSpace:"nowrap" }}>
                               {inr(calcBgAmt((a as ActivityResponse).budget,liveAdd((a as ActivityResponse).id,(a as ActivityResponse).additionalBudget),(a as ActivityResponse).bgaussShare))}
                             </td>
-                            <td style={{ padding:"8px 10px",textAlign:"right",fontWeight:700,color:"#0a2540" }}>
+                            <td style={{ padding:"8px 10px",textAlign:"right",fontWeight:700,color:"#0a2540",whiteSpace:"nowrap" }}>
                               {inr((a as ActivityResponse).budget+liveAdd((a as ActivityResponse).id,(a as ActivityResponse).additionalBudget))}
                             </td>
                             {selected.status==="Approved"?<td style={{ padding:"8px 10px",textAlign:"center" }}><button onClick={()=>toggleActuals((a as ActivityResponse).id)} style={{ background:openActualsId===(a as ActivityResponse).id?"#0a2540":"#16a34a",color:"#fff",border:"none",borderRadius:6,padding:"5px 12px",fontSize:11,fontWeight:700,cursor:"pointer",whiteSpace:"nowrap",display:"flex",alignItems:"center",gap:4,margin:"0 auto" }}>📋 {openActualsId===(a as ActivityResponse).id?"Close ▲":"Post-Activity ▼"}</button></td>
@@ -2065,6 +2281,14 @@ export default function ApproverDashboard() {
                                   <CnPanel proposalId={selected.id} activityId={a.id} instance={instance}
                                     refreshKey={`${d.proofMedia.length}-${d.invoiceMedia.length}-${a.actualEndDate ?? ""}`} />
                                 </div>
+                                <div style={{ marginTop:10 }}>
+                                  <CnAttachments activityId={a.id} instance={instance}
+                                    refreshKey={`${d.proofMedia.length}-${d.invoiceMedia.length}`} />
+                                </div>
+                                <div style={{ marginTop:10 }}>
+                                  <CnEmailHistory activityId={a.id} instance={instance}
+                                    refreshKey={`${a.actualEndDate ?? ""}`} />
+                                </div>
 
                               </div>
                             </td>
@@ -2095,7 +2319,7 @@ export default function ApproverDashboard() {
                     return rows.map(({label,value,hi,blue,warn})=>(
                       <div key={label}>
                         <div style={{ fontSize:9,color:"#64748b",textTransform:"uppercase",letterSpacing:"0.05em" }}>{label}</div>
-                        <div style={{ fontSize:14,fontWeight:700,color:warn?"#fca5a5":hi?"#86efac":blue?"#93c5fd":"#e2e8f0" }}>{value}</div>
+                        <div style={{ fontSize:14,fontWeight:700,color:warn?"#fca5a5":hi?"#86efac":blue?"#93c5fd":"#e2e8f0",whiteSpace:"nowrap" }}>{value}</div>
                         {warn&&<div style={{ fontSize:8,color:"#fca5a5" }}>⚠ over limit</div>}
                       </div>
                     ));
@@ -2212,7 +2436,7 @@ export default function ApproverDashboard() {
                               </div>
                               <div style={{ display:"flex",flexDirection:"column",gap:3,alignItems:"flex-end",minWidth:120 }}>
                                 <span style={{ fontSize:10,color:"#6b7280",fontWeight:600,textTransform:"uppercase",letterSpacing:"0.04em" }}>New Total</span>
-                                <span style={{ fontSize:14,fontWeight:700,color:"#0a2540" }}>{inr(a.budget+newAdd)}</span>
+                                <span style={{ fontSize:14,fontWeight:700,color:"#0a2540",whiteSpace:"nowrap" }}>{inr(a.budget+newAdd)}</span>
                                 {diff>0&&<span style={{ fontSize:11,color:"#16a34a",fontWeight:600 }}>+{inr(diff)} added</span>}
                                 {diff<0&&<span style={{ fontSize:11,color:"#dc2626",fontWeight:600 }}>{inr(diff)} reduced</span>}
                               </div>
@@ -2228,7 +2452,7 @@ export default function ApproverDashboard() {
                         return (
                           <div style={{ background:"#0a2540",borderRadius:8,padding:"12px 16px",display:"flex",gap:24,flexWrap:"wrap",marginBottom:16 }}>
                             {[{label:"Old Budget",val:inr(selected.totalBudget),c:"#e2e8f0"},{label:"Additional",val:`+${inr(totalNewAdd)}`,c:totalNewAdd>0?"#fbbf24":"#e2e8f0"},{label:"New Total Budget",val:inr(totalNewBudget),c:"#86efac"},...(netNew!==0?[{label:"Net Change",val:`${netNew>0?"+":""}${inr(netNew)}`,c:netNew>0?"#fbbf24":"#fca5a5"}]:[])].map(({label,val,c})=>(
-                              <div key={label}><div style={{ fontSize:9,color:"#64748b",textTransform:"uppercase",letterSpacing:"0.05em" }}>{label}</div><div style={{ fontSize:14,fontWeight:700,color:c }}>{val}</div></div>
+                              <div key={label}><div style={{ fontSize:9,color:"#64748b",textTransform:"uppercase",letterSpacing:"0.05em" }}>{label}</div><div style={{ fontSize:14,fontWeight:700,color:c,whiteSpace:"nowrap" }}>{val}</div></div>
                             ))}
                           </div>
                         );

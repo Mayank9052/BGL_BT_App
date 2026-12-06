@@ -5,6 +5,7 @@ using BGL_BT_App.Backend.Models;
 using BGL_BT_App.Backend.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.EntityFrameworkCore;
 
 namespace BGL_BT_App.Backend.Controllers;
@@ -19,7 +20,9 @@ public class ProposalsController : ControllerBase
     private readonly IEmailService _emailService;
     private readonly ILogger<ProposalsController> _logger;
     private readonly IServiceScopeFactory _scopeFactory;
-    private readonly DailyDigestService _digestService; // ← NEW: immediate-send
+    private readonly DailyDigestService _digestService; // ← immediate-send
+    private readonly IConfiguration _config;             // ← NEW (1G): Email:SuppressIndividualForwardMails
+    private readonly DealerTypeService _dealerType;      // ← 26.10: RRERP Old/New rule (shared)
 
     private string GraphToken() =>
         Request.Headers["X-Graph-Token"].FirstOrDefault() ?? "";
@@ -30,14 +33,18 @@ public class ProposalsController : ControllerBase
         IEmailService emailService,
         ILogger<ProposalsController> logger,
         IServiceScopeFactory scopeFactory,
-        DailyDigestService digestService) // ← NEW
+        DailyDigestService digestService,
+        IConfiguration config,              // ← NEW (1G)
+        DealerTypeService dealerType)       // ← 26.10
     {
         _db             = db;
         _bapl           = bapl;
         _emailService   = emailService;
         _logger         = logger;
         _scopeFactory   = scopeFactory;
-        _digestService  = digestService; // ← NEW
+        _digestService  = digestService;
+        _config         = config;
+        _dealerType     = dealerType;
     }
 
     // ── POST /api/proposals ───────────────────────────────────────────────────
@@ -452,6 +459,62 @@ public class ProposalsController : ControllerBase
         return Ok(ToResponse(updated));
     }
 
+    // ── DELETE /api/proposals/{id} ────────────────────────────────────────────
+    // [BTL-2026-10-26] Admin role only (Users.Role = "Admin"; Manager is NOT allowed).
+    // Hard delete in one transaction: AI reviews + flags, approval decisions,
+    // activity media, activities, proposal. Logged with who/what for audit.
+    [HttpDelete("{id:guid}")]
+    public async Task<IActionResult> Delete(Guid id)
+    {
+        var email  = CurrentUserEmail();
+        var caller = await _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Email == email);
+        if (caller is null || !string.Equals(caller.Role, "Admin", StringComparison.OrdinalIgnoreCase))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "Only Admin can delete proposals." });
+
+        var proposal = await _db.Proposals
+            .Include(p => p.Activities)
+                .ThenInclude(a => a.MediaFiles)
+            .FirstOrDefaultAsync(p => p.Id == id);
+        if (proposal is null) return NotFound(new { message = "Proposal not found." });
+
+        var token = proposal.TokenNumber ?? proposal.Id.ToString();
+        try
+        {
+            // EnableRetryOnFailure is on → user transactions must run inside the execution strategy.
+            var strategy = _db.Database.CreateExecutionStrategy();
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var tx = await _db.Database.BeginTransactionAsync();
+
+                var reviews = await _db.ProposalAiReviews
+                    .Include(r => r.Flags)
+                    .Where(r => r.ProposalId == id)
+                    .ToListAsync();
+                _db.RemoveRange(reviews.SelectMany(r => r.Flags).Cast<object>());
+                _db.RemoveRange(reviews);
+
+                var decisions = await _db.ApprovalDecisions.Where(d => d.ProposalId == id).ToListAsync();
+                _db.ApprovalDecisions.RemoveRange(decisions);
+
+                _db.ActivityMediaFiles.RemoveRange(proposal.Activities.SelectMany(a => a.MediaFiles));
+                _db.ProposalActivities.RemoveRange(proposal.Activities);
+                _db.Proposals.Remove(proposal);
+
+                await _db.SaveChangesAsync();
+                await tx.CommitAsync();
+            });
+        }
+        catch (DbUpdateException ex)
+        {
+            _logger.LogWarning(ex, "Delete blocked for proposal {Token} by {User}", token, email);
+            return Conflict(new { message = "Proposal could not be deleted — other records still refer to it (e.g. Credit Note data). Nothing was deleted." });
+        }
+
+        _logger.LogWarning("Proposal {Token} ({Dealer}, {Month} {Year}, status {Status}) DELETED by {User}",
+            token, proposal.DealerName, proposal.Month, proposal.Year, proposal.Status, email);
+        return Ok(new { deleted = true, token });
+    }
+
     // ── POST /api/proposals/{id}/dealer-sendback ──────────────────────────────
     [HttpPost("{id:guid}/dealer-sendback")]
     [Authorize(AuthenticationSchemes = "DealerJwt")]
@@ -804,7 +867,7 @@ public class ProposalsController : ControllerBase
         // ── BUDGET ADDITION re-approval: if dealer sent a budget request,
         // send the dedicated budget addition email (amber) instead of the
         // regular checker-forward email (navy), so Vijay knows it's a
-        // budget re-approval, not a fresh proposal.
+        // budget re-approval, not a fresh proposal. (Unchanged — still sent individually.)
         if (proposal.DealerSentBack && _emailService is GraphEmailService graphSvc)
         {
             try
@@ -827,35 +890,237 @@ public class ProposalsController : ControllerBase
         }
         else
         {
-            // Regular forward — try the delegated (X-Graph-Token) path first,
-            // since it sends from the Checker's own browser session exactly
-            // as before. Fall back to the app-only immediate-send path (still
-            // using the Checker's own email as sender) if no delegated token
-            // was attached to this request.
-            var graphToken = GraphToken();
-            bool sent; string? error;
+            // ── 1G (Shivam, 26.10.2026): individual "Forward to Final Approver" mails
+            // are switched OFF. The Checker reviews all proposals, then sends ONE
+            // summary via POST /api/proposals/forward-summary.
+            // Set "Email:SuppressIndividualForwardMails": false in appsettings.json
+            // to restore the old one-mail-per-proposal behaviour.
+            var suppressIndividual = _config.GetValue("Email:SuppressIndividualForwardMails", true);
 
-            if (!string.IsNullOrWhiteSpace(graphToken))
+            if (suppressIndividual)
             {
-                (sent, error) = await _emailService.SendCheckerForwardMailAsync(proposal, graphToken);
-                if (!sent)
-                    _logger.LogWarning("Delegated checker-forward mail failed for {Id}: {Error} — trying immediate app-only send.", proposal.Id, error);
+                _logger.LogInformation(
+                    "Proposal {Token} forwarded by {Checker} — individual mail suppressed; will be included in the forward summary.",
+                    proposal.TokenNumber, proposal.CheckedByEmail);
             }
             else
             {
-                sent = false;
-            }
+                // Regular forward — try the delegated (X-Graph-Token) path first,
+                // since it sends from the Checker's own browser session exactly
+                // as before. Fall back to the app-only immediate-send path (still
+                // using the Checker's own email as sender) if no delegated token
+                // was attached to this request.
+                var graphToken = GraphToken();
+                bool sent; string? error;
 
-            if (!sent)
-            {
-                var (immSent, immError) = await _digestService.SendForwardDigestNowAsync(
-                    new List<Guid> { proposal.Id }, CurrentUserEmail());
-                if (!immSent)
-                    _logger.LogWarning("Immediate app-only forward mail also failed for {Id}: {Error}", proposal.Id, immError);
+                if (!string.IsNullOrWhiteSpace(graphToken))
+                {
+                    (sent, error) = await _emailService.SendCheckerForwardMailAsync(proposal, graphToken);
+                    if (!sent)
+                        _logger.LogWarning("Delegated checker-forward mail failed for {Id}: {Error} — trying immediate app-only send.", proposal.Id, error);
+                }
+                else
+                {
+                    sent = false;
+                }
+
+                if (!sent)
+                {
+                    var (immSent, immError) = await _digestService.SendForwardDigestNowAsync(
+                        new List<Guid> { proposal.Id }, CurrentUserEmail());
+                    if (!immSent)
+                        _logger.LogWarning("Immediate app-only forward mail also failed for {Id}: {Error}", proposal.Id, immError);
+                }
             }
         }
 
         return Ok(ToResponse(proposal));
+    }
+
+    // ── POST /api/proposals/forward-summary ──────────────────────────────────
+    // 1G: Checker clicks "Send summary to Final Approver" once all proposals are
+    // reviewed and confirmed. Sends ONE mail covering every proposal that has been
+    // forwarded and is still Pending with the Final Approver, ordered State → Dealer.
+    // Optional ?since=yyyy-MM-dd → only proposals forwarded on/after that date (IST).
+    [HttpPost("forward-summary")]
+    public async Task<IActionResult> SendForwardSummary([FromQuery] string? since)
+    {
+        var q = _db.Proposals.AsNoTracking()
+            .Where(p => p.Status == "Pending" && p.CheckedByEmail != null);
+
+        if (DateOnly.TryParse(since, out var sinceDate))
+        {
+            var sinceIst = new DateTimeOffset(sinceDate.ToDateTime(TimeOnly.MinValue), TimeSpan.FromHours(5.5));
+            q = q.Where(p => p.CheckedAt >= sinceIst);
+        }
+
+        var ids = await q
+            .OrderBy(p => p.State).ThenBy(p => p.DealerName)
+            .Select(p => p.Id)
+            .ToListAsync();
+
+        if (ids.Count == 0)
+            return BadRequest(new { message = "No forwarded proposals are pending with the Final Approver." });
+
+        var (sent, error) = await _digestService.SendForwardDigestNowAsync(ids, CurrentUserEmail());
+        if (!sent)
+            return BadRequest(new { message = $"Summary mail not sent — {error ?? "unknown error"}." });
+
+        _logger.LogInformation("Forward summary sent by {Checker}: {Count} proposals.", CurrentUserEmail(), ids.Count);
+        return Ok(new { sent = true, proposals = ids.Count });
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════
+    // 27.10.2026 — Forward + state-wise summary mail IMMEDIATELY (no midnight wait)
+    // ═══════════════════════════════════════════════════════════════════════
+    public record ForwardNowRequest(List<Guid> ProposalIds);
+    public record ForwardSummaryResult(bool Sent, string Via, string[] To, string[] Cc,
+        string SentAtIst, int Proposals, int States, string Subject, string? Error);
+    public sealed class ForwardSummaryStatusRow
+    {
+        public int? PendingMail { get; set; }      // forwarded, still Pending, summary mail NOT sent yet
+        public int? WithApprover { get; set; }     // forwarded, still Pending with Final Approver
+        public DateTimeOffset? LastSentAt { get; set; }
+        public int? LastBatch { get; set; }
+    }
+
+    private string ProposalsTable()
+    {
+        var et = _db.Model.FindEntityType(typeof(Proposal));
+        return $"[{et?.GetSchema() ?? "dbo"}].[{et?.GetTableName() ?? "Proposals"}]";
+    }
+
+    // ── POST /api/proposals/forward-now ──────────────────────────────────────
+    // "Forward Selected to Final Approver": forwards every selected proposal and sends
+    // ONE state-wise summary mail right away (as the Checker, copy in her Sent Items).
+    [HttpPost("forward-now")]
+    public async Task<IActionResult> ForwardNow([FromBody] ForwardNowRequest req)
+    {
+        if (req?.ProposalIds is null || req.ProposalIds.Count == 0)
+            return BadRequest(new { message = "Select at least one proposal." });
+
+        var forwarded = new List<Guid>();
+        var failed    = new List<object>();
+        var skipped   = 0;
+        foreach (var id in req.ProposalIds.Distinct())
+        {
+            var cur = await _db.Proposals.AsNoTracking().Where(p => p.Id == id)
+                .Select(p => new { p.Status, p.CheckedByEmail, p.TokenNumber }).FirstOrDefaultAsync();
+            if (cur is null)                { failed.Add(new { id, error = "not found" }); continue; }
+            if (cur.Status != "Pending")    { failed.Add(new { id, token = cur.TokenNumber, error = $"status is {cur.Status}" }); continue; }
+            if (cur.CheckedByEmail != null) { skipped++; continue; }   // already forwarded earlier
+
+            var r = await ForwardToApprover(id);    // same rules as the single Forward button (no individual mail)
+            if (r.Result is IStatusCodeActionResult sc && (sc.StatusCode ?? 200) >= 400)
+                failed.Add(new { id, token = cur.TokenNumber, error = $"HTTP {sc.StatusCode}" });
+            else forwarded.Add(id);
+        }
+        _db.ChangeTracker.Clear();
+
+        ForwardSummaryResult? mail = forwarded.Count > 0 ? await SendSummaryMailAsync(forwarded) : null;
+        _logger.LogInformation("Forward-now by {User}: {F} forwarded, {X} failed, {S} skipped, mail {M}",
+            CurrentUserEmail(), forwarded.Count, failed.Count, skipped, mail?.Sent);
+        return Ok(new { forwarded = forwarded.Count, failed = failed.Count, skipped, failedDetails = failed, mail });
+    }
+
+    // ── GET /api/proposals/forward-summary/status ────────────────────────────
+    // For the Checker's banner: last summary mail time + forwarded proposals not yet mailed.
+    [HttpGet("forward-summary/status")]
+    public async Task<IActionResult> ForwardSummaryStatus()
+    {
+                var t = ProposalsTable();
+        try
+        {
+            // [BTL-2026-11-14] SQL built in a variable first (no EF1002). Only the table name from
+            // the EF model is inserted — no user input in this query.
+            var sql = $@"
+                SELECT
+                  SUM(CASE WHEN Status = 'Pending' AND CheckedByEmail IS NOT NULL AND ISNULL(DigestSent, 0) = 0 THEN 1 ELSE 0 END) AS PendingMail,
+                  SUM(CASE WHEN Status = 'Pending' AND CheckedByEmail IS NOT NULL THEN 1 ELSE 0 END) AS WithApprover,
+                  CAST(MAX(DigestSentAt) AS datetimeoffset) AS LastSentAt,
+                  (SELECT COUNT(*) FROM {t} x WHERE x.DigestSentAt = (SELECT MAX(DigestSentAt) FROM {t})) AS LastBatch
+                FROM {t}";
+            var row = (await _db.Database.SqlQueryRaw<ForwardSummaryStatusRow>(sql).ToListAsync()).FirstOrDefault();
+            return Ok(new
+            {
+                pendingMail  = row?.PendingMail ?? 0,
+                withApprover = row?.WithApprover ?? 0,
+                lastSentAt   = row?.LastSentAt,
+                lastBatch    = row?.LastBatch ?? 0,
+                to           = ForwardSummaryMail.SplitEmails(_config["Email:ForwardSummaryTo"] ?? "durgesh.guptaa@bgauss.com"),
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Forward summary status query failed");
+            return Ok(new { pendingMail = 0, withApprover = 0, lastSentAt = (DateTimeOffset?)null, lastBatch = 0, error = ex.Message });
+        }
+    }
+
+    // ── POST /api/proposals/forward-summary/send-pending ─────────────────────
+    // Sends NOW every forwarded proposal whose summary mail has not gone yet
+    // (e.g. today's batch that was waiting for the old midnight digest).
+    [HttpPost("forward-summary/send-pending")]
+    public async Task<IActionResult> SendPendingSummary()
+    {
+        var t = ProposalsTable();
+        // [BTL-2026-11-14] SQL built in a variable first (no EF1002). Only the EF table name is inserted.
+        var sql = $@"
+            SELECT Id AS [Value] FROM {t}
+            WHERE Status = 'Pending' AND CheckedByEmail IS NOT NULL AND ISNULL(DigestSent, 0) = 0";
+        var ids = await _db.Database.SqlQueryRaw<Guid>(sql).ToListAsync();
+        if (ids.Count == 0)
+            return Ok(new { message = "Nothing waiting — every forwarded proposal has already been mailed.", mail = (ForwardSummaryResult?)null });
+
+        var mail = await SendSummaryMailAsync(ids);
+        return mail.Sent ? Ok(new { mail })
+                         : BadRequest(new { message = $"Summary mail NOT sent — {mail.Error}", mail });
+    }
+
+    private async Task<ForwardSummaryResult> SendSummaryMailAsync(List<Guid> ids)
+    {
+        var caller = CurrentUserEmail();
+        var list = await _db.Proposals.AsNoTracking().Include(p => p.Activities)
+            .Where(p => ids.Contains(p.Id)).ToListAsync();
+        var built = ForwardSummaryMail.Build(list, caller, _config["Email:ApproverPortalUrl"] ?? "https://btl.bgauss.com/approver");
+
+        var to = ForwardSummaryMail.SplitEmails(_config["Email:ForwardSummaryTo"] ?? "durgesh.guptaa@bgauss.com");
+        var cc = ForwardSummaryMail.SplitEmails(_config["Email:ForwardSummaryCc"]);
+        if (caller.Contains('@') && !cc.Contains(caller, StringComparer.OrdinalIgnoreCase)
+            && !to.Contains(caller, StringComparer.OrdinalIgnoreCase)) cc.Add(caller);   // Checker gets a copy in her inbox
+
+        // 1) as the Checker (delegated) — the mail is in her Sent Items
+        var graphToken = Request.Headers["X-Graph-Token"].FirstOrDefault() ?? "";
+        var (sent, error) = await ForwardSummaryMail.SendAsUserAsync(graphToken, built, to, cc);
+        var via = "Checker mailbox (state-wise summary)";
+
+        // 2) fallback: existing app-only digest sender (standard digest format)
+        if (!sent)
+        {
+            _logger.LogWarning("Delegated summary mail failed: {Error} — falling back to app-only digest.", error);
+            var (s2, e2) = await _digestService.SendForwardDigestNowAsync(ids, caller);
+            if (s2) { sent = true; via = "BTL system mailbox (standard digest)"; error = null; }
+            else error = $"{error}; app-only: {e2}";
+        }
+
+        if (sent)
+        {
+            try
+            {
+                // [BTL-2026-11-14] SQL built in a variable first (no EF1002). Ids are passed as
+                // SQL parameters ({0},{1},…), never inserted as text.
+                var p = string.Join(",", ids.Select((_, i) => $"{{{i}}}"));
+                var sql = $"UPDATE {ProposalsTable()} SET DigestSent = 1, DigestSentAt = SYSUTCDATETIME(), DigestSendError = NULL WHERE Id IN ({p})";
+                await _db.Database.ExecuteSqlRawAsync(sql, ids.Cast<object>().ToArray());
+            }
+            catch (Exception ex) { _logger.LogWarning(ex, "Could not mark proposals as mailed (DigestSent)."); }
+        }
+
+        var now = ForwardSummaryMail.NowIst();
+        _logger.LogInformation("Forward summary mail by {User}: sent={Sent} via={Via} proposals={N} to={To}",
+            caller, sent, via, built.Proposals, string.Join(",", to));
+        return new ForwardSummaryResult(sent, sent ? via : "—", to.ToArray(), cc.ToArray(),
+            now.ToString("yyyy-MM-dd HH:mm"), built.Proposals, built.States, built.Subject, error);
     }
 
         // ── GET /api/proposals/my-team-proposals ──────────────────────────────────
@@ -988,7 +1253,7 @@ public class ProposalsController : ControllerBase
     private static DateOnly? ParseDate(string? value) =>
         DateOnly.TryParse(value, out var date) ? date : null;
 
-        private static readonly string[] MonthNames = {
+    private static readonly string[] MonthNames = {
         "January","February","March","April","May","June",
         "July","August","September","October","November","December"
     };
@@ -1032,45 +1297,57 @@ public class ProposalsController : ControllerBase
         return (true, null);
     }
 
+    // Allowed CAC per vehicle: New ₹6,000 / Old ₹4,000.
+    // Old / New = RRERP rule in DealerTypeService (onboarding OR first sale within the last
+    // N months, default 3). Dealer Mapping type is used only when the dealer has no code.
     private async Task<(int AllowedCac, string? Warning)>
     GetCacLimitAsync(string dealerName, decimal actualCac)
     {
         try
         {
-            var cutoff = DateTime.UtcNow.AddMonths(-4).Date;
-
-            var dealer = await _bapl.DealerMasters
+            var mapping = await DealerNameMatcher.FindMappingAsync(_db, dealerName);
+            var dealer  = await _bapl.DealerMasters
                 .AsNoTracking()
                 .FirstOrDefaultAsync(d => d.CustomerName == dealerName && d.Active == "Y");
+            var code = dealer?.CustomerCode ?? mapping?.DealerCode;
 
-            if (dealer == null) return (4000, null);
+            bool   isNew;
+            string source;
+            var    t = mapping?.DealerTypeOverride == true ? null : await _dealerType.ClassifyOneAsync(code);
+            if (mapping?.DealerTypeOverride == true)           // Admin override after cross-check wins
+            { isNew = string.Equals(mapping.DealerType, "New", StringComparison.OrdinalIgnoreCase); source = "Dealer Mapping override"; }
+            else if (t is not null) { isNew = t.IsNew; source = "RRERP"; }
+            else if (string.Equals(mapping?.DealerType, "New", StringComparison.OrdinalIgnoreCase)) { isNew = true; source = "Dealer Mapping"; }
+            else if (mapping is not null || dealer is not null) { isNew = false; source = mapping?.DealerType is null ? "default" : "Dealer Mapping"; }
+            else return (4000, null);
 
-            bool isNew = dealer.OnboardedDate.HasValue &&
-                        dealer.OnboardedDate.Value.Date >= cutoff;
+            var months = _dealerType.WindowMonths;
+            double avg = 0;
+            if (!string.IsNullOrWhiteSpace(code))
+            {
+                var rows = await _bapl.Database
+                    .SqlQueryRaw<MonthlyCount>(@"
+                        SELECT
+                            YEAR(TRY_CONVERT(DATE, salebill_date, 105))  AS [Year],
+                            MONTH(TRY_CONVERT(DATE, salebill_date, 105)) AS [Month],
+                            COUNT(*) AS RetailCount
+                        FROM DMS_SaleBill
+                        WHERE dealer_code = {0}
+                        AND IsDelete    = 0
+                        AND TRY_CONVERT(DATE, salebill_date, 105) IS NOT NULL
+                        AND TRY_CONVERT(DATE, salebill_date, 105) >= {1}
+                        GROUP BY
+                            YEAR(TRY_CONVERT(DATE, salebill_date, 105)),
+                            MONTH(TRY_CONVERT(DATE, salebill_date, 105))",
+                        code, _dealerType.Cutoff)
+                    .ToListAsync();
+                avg = (double)rows.Sum(r => r.RetailCount) / months;
+            }
 
-            var rows = await _bapl.Database
-                .SqlQueryRaw<MonthlyCount>(@"
-                    SELECT
-                        YEAR(TRY_CONVERT(DATE, salebill_date, 105))  AS [Year],
-                        MONTH(TRY_CONVERT(DATE, salebill_date, 105)) AS [Month],
-                        COUNT(*) AS RetailCount
-                    FROM DMS_SaleBill
-                    WHERE dealer_code = {0}
-                    AND IsDelete    = 0
-                    AND TRY_CONVERT(DATE, salebill_date, 105) IS NOT NULL
-                    AND TRY_CONVERT(DATE, salebill_date, 105) >= {1}
-                    GROUP BY
-                        YEAR(TRY_CONVERT(DATE, salebill_date, 105)),
-                        MONTH(TRY_CONVERT(DATE, salebill_date, 105))",
-                    dealer.CustomerCode, cutoff)
-                .ToListAsync();
-
-            double avg        = (double)rows.Sum(r => r.RetailCount) / 4.0;
-            int    allowedCac = isNew ? 6000 : 4000;
-
+            int allowedCac = isNew ? 6000 : 4000;
             string? warning = actualCac > allowedCac
                 ? $"CAC/CPL ₹{actualCac:N0} exceeds allowed ₹{allowedCac}/vehicle " +
-                  $"({(isNew ? "New" : "Old")} dealer, avg {avg:N1} retails/month). " +
+                  $"({(isNew ? "New" : "Old")} dealer per {source}, avg {avg:N1} retails/month over {months} months). " +
                   "Deviation approval required."
                 : null;
 
@@ -1096,7 +1373,7 @@ public class ProposalsController : ControllerBase
         p.CheckedByEmail, p.CheckedAt, p.DealerNotified, p.DealerEmail,
         p.DealerSendBackNote, p.DealerSentBack, p.DealerSentBackAt,
         p.CheckerRemarks,
-        p.TeamNotified, p.TeamNotifiedAt,   // ← NEW
+        p.TeamNotified, p.TeamNotifiedAt,
         p.Activities.Select(a => new ActivityResponseDto(
             a.Id, a.ActivityType, a.Category,
             a.Subcategory, a.Qty, a.SalesPercent,

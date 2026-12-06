@@ -1,5 +1,9 @@
 // src/pages/AnalyticsDashboard.tsx
 // Full analytics dashboard — region/state/activity/budget/lead/daily data insights
+// [BTL-2026-10-28] Every table: sortable headers (click ▲ → ▼ → off) + pagination (10/25/50/100).
+//                  Totals / Avg rows always cover ALL filtered rows, not just the visible page.
+// [BTL-2026-10-31] Daily Activity Report + PPT / PDF / Excel now FOLLOW the header Year / Month filter
+//                  (e.g. 2026 + September → 01.09.2026 – 30.09.2026). From–To can still be changed by hand.
 import { useState, useMemo, useEffect } from "react";
 import { useMsal } from "@azure/msal-react";
 import { fetchProposals, type ProposalResponse } from "../services/proposalService";
@@ -8,6 +12,14 @@ import DownloadReportButton from "../components/DownloadReportButton";
 import type { ExportColumn } from "../utils/exportReport";
 import { fetchLeadReport, type LeadReportApiRow } from "../services/leadReportService";
 import "./AnalyticsDashboard.css";
+import { API_BASE_URL } from "../authConfig";   // [BTL-2026-10-27b] same media base as Approver / Staff dashboards
+import { fetchDealerStatus, buildInactiveMatcher } from "../services/dealerStatusService";   // [BTL-2026-10-26c]
+// [BTL-2026-10-26] multi-select filters + custom date range + Daily PPT
+import MultiSelectDropdown from "../components/MultiSelectDropdown";
+import { buildDailyReportPpt } from "../utils/dailyReportPpt";
+import { buildDailyReportPdf } from "../utils/dailyReportPdf";       // [BTL-2026-10-26b]
+import { buildDailyReportExcel } from "../utils/dailyReportExcel";   // [BTL-2026-10-26b]
+import { useSortPage, SortTh, Pager, type SortGetter } from "../components/TableTools";   // [BTL-2026-10-28]
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 const inr = (v: number) => "₹" + Math.round(v).toLocaleString("en-IN");
@@ -17,6 +29,7 @@ const inrL = (v: number) => {
   if (v >= 1_000)       return `₹${(v / 1_000).toFixed(0)}K`;
   return `₹${Math.round(v)}`;
 };
+void inr;
 const pct = (a: number, b: number) => b > 0 ? Math.round((a / b) * 100) : 0;
 const clamp = (v: number, max = 100) => Math.min(v, max);
 
@@ -24,6 +37,12 @@ const MONTHS = ["January","February","March","April","May","June",
                 "July","August","September","October","November","December"];
 const MONTH_SHORT = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
 const CURRENT_YEAR = new Date().getFullYear();
+
+// [BTL-2026-10-28] sort getters that just read a field of the row
+function byKeys<T>(keys: string[]): Record<string, SortGetter<T>> {
+  return Object.fromEntries(keys.map((k) => [k, (r: T) => (r as any)[k] as string | number | null])) as Record<string, SortGetter<T>>;
+}
+const EMPTY_ENTRIES: never[] = [];
 
 // ─── Bar component ────────────────────────────────────────────────────────────
 const Bar = ({ value, max, color, height = 8 }: { value: number; max: number; color: string; height?: number }) => (
@@ -197,16 +216,113 @@ interface ProofMedia {
   id: string; fileUrl: string; fileName: string; fileType: string | null;
   capturedAt: string; latitude?: number | null; longitude?: number | null;
 }
-const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+// [BTL-2026-10-27b] media URLs — same API base as the other dashboards; handles "\\", missing "/", spaces
+const API_BASE = String(API_BASE_URL || import.meta.env.VITE_API_BASE_URL || "").replace(/\/$/, "");
+const cleanMediaPath = (url: string) => {
+  let p = url.trim().replace(/\\/g, "/").replace(/^~\//, "/");
+  if (!p.startsWith("/")) p = `/${p}`;
+  return /%[0-9a-f]{2}/i.test(p) ? p : encodeURI(p);
+};
 const resolveMediaUrl = (url: string | null | undefined): string => {
   if (!url) return "";
-  if (url.startsWith("http://") || url.startsWith("https://")) return url;
-  return `${API_BASE}${url.startsWith("/") ? url : `/${url}`}`;
+  if (/^(https?:|data:|blob:)/i.test(url)) return url;
+  return `${API_BASE}${cleanMediaPath(url)}`;
+};
+// Tried in order when a thumbnail fails to load
+const mediaUrlCandidates = (url: string | null | undefined): string[] => {
+  if (!url) return [];
+  if (/^(https?:|data:|blob:)/i.test(url)) return [url];
+  const p = cleanMediaPath(url);
+  const list = [`${API_BASE}${p}`, `${window.location.origin}${p}`];
+  if (!/\/uploads\//i.test(p)) list.push(`${API_BASE}/uploads${p}`);
+  return Array.from(new Set(list));
 };
 const mediaIconFor = (t: string | null) =>
   !t ? "📎" : t.startsWith("image/") ? "🖼" : t.includes("pdf") ? "📄" : t.startsWith("video/") ? "🎬" : "📎";
 const isImageType = (t: string | null) => !!t?.startsWith("image/");
 const isVideoType = (t: string | null) => !!t?.startsWith("video/");
+
+// ── [BTL-2026-10-27b] thumbnail (falls back through URL candidates, then an icon) ──
+function MediaThumb({ m, size = 30, onClick }: { m: ProofMedia; size?: number; onClick: () => void }) {
+  const urls = useMemo(() => mediaUrlCandidates(m.fileUrl), [m.fileUrl]);
+  const [i, setI] = useState(0);
+  const img = isImageType(m.fileType) && i < urls.length;
+  return (
+    <button type="button" className="an-thumb" style={{ width: size, height: size }} onClick={onClick}
+      title={`${m.fileName} · ${new Date(m.capturedAt).toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: true })} — click to view`}>
+      {img
+        ? <img src={urls[i]} alt="" loading="lazy" onError={() => setI((x) => x + 1)}/>
+        : <span className="an-thumb-icon">{isVideoType(m.fileType) ? "🎬" : isImageType(m.fileType) ? "🖼" : mediaIconFor(m.fileType)}</span>}
+    </button>
+  );
+}
+
+// ── [BTL-2026-10-27b] gallery: every photo / video / file viewable, ◀ ▶, keyboard, counter ──
+function MediaGallery({ items, index, title, onClose }: { items: ProofMedia[]; index: number; title: string; onClose: () => void }) {
+  const [i, setI] = useState(Math.min(Math.max(index, 0), Math.max(items.length - 1, 0)));
+  const [u, setU] = useState(0);
+  const m = items[i];
+  const urls = useMemo(() => (m ? mediaUrlCandidates(m.fileUrl) : []), [m]);
+  useEffect(() => { setU(0); }, [i]);
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+      else if (e.key === "ArrowRight") setI((x) => (x + 1) % items.length);
+      else if (e.key === "ArrowLeft") setI((x) => (x - 1 + items.length) % items.length);
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [items.length, onClose]);
+  if (!m) return null;
+  const url = urls[Math.min(u, urls.length - 1)] ?? "";
+  const failed = u >= urls.length;
+  const when = new Date(m.capturedAt).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true });
+  return (
+    <div className="an-gal" onClick={onClose}>
+      <div className="an-gal-box" onClick={(e) => e.stopPropagation()}>
+        <div className="an-gal-head">
+          <div className="an-gal-title">{title}<span>{i + 1} / {items.length}</span></div>
+          <div className="an-gal-meta">
+            🕐 {when}
+            {m.latitude != null && m.longitude != null
+              ? <a href={`https://maps.google.com/?q=${m.latitude},${m.longitude}`} target="_blank" rel="noreferrer">📍 GPS {m.latitude.toFixed(5)}, {m.longitude.toFixed(5)}</a>
+              : <span className="an-gal-nogps">No GPS</span>}
+            <a href={url} target="_blank" rel="noreferrer">Open ↗</a>
+            <a href={url} download={m.fileName}>⬇ Download</a>
+          </div>
+          <button type="button" className="an-gal-close" onClick={onClose} aria-label="Close">✕</button>
+        </div>
+        <div className="an-gal-stage">
+          {items.length > 1 && <button type="button" className="an-gal-nav an-gal-prev" aria-label="Previous"
+            onClick={() => setI((x) => (x - 1 + items.length) % items.length)}>‹</button>}
+          {isImageType(m.fileType) && !failed
+            ? <img key={url} src={url} alt={m.fileName} onError={() => setU((x) => x + 1)}/>
+            : isVideoType(m.fileType)
+              ? <video key={url} src={url} controls autoPlay/>
+              : <div className="an-gal-file">
+                  <div style={{ fontSize: 48 }}>{isImageType(m.fileType) ? "🖼" : mediaIconFor(m.fileType)}</div>
+                  <div className="an-gal-fname">{m.fileName}</div>
+                  <div style={{ fontSize: 12, color: "#94a3b8", marginBottom: 12 }}>
+                    {isImageType(m.fileType) ? "This image format can't be previewed in the browser." : "Preview not available."}</div>
+                  <a href={resolveMediaUrl(m.fileUrl)} target="_blank" rel="noreferrer">Open / Download ↗</a>
+                </div>}
+          {items.length > 1 && <button type="button" className="an-gal-nav an-gal-next" aria-label="Next"
+            onClick={() => setI((x) => (x + 1) % items.length)}>›</button>}
+        </div>
+        <div className="an-gal-name">{m.fileName}</div>
+        {items.length > 1 && (
+          <div className="an-gal-strip">
+            {items.map((x, k) => (
+              <div key={x.id} className={`an-gal-strip-item${k === i ? " is-active" : ""}`}>
+                <MediaThumb m={x} size={52} onClick={() => setI(k)}/>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
 
 interface StateRow { state:string; proposals:number; budget:number; approved:number; lead:number; retail:number; cac:number; }
 interface ActivityRow { name:string; count:number; budget:number; lead:number; retail:number; atl:number; btl:number; }
@@ -223,6 +339,7 @@ interface DailySummaryRow {
   leads: number; punched: number; gap: number; convPct: number;
   proposalId: string; activityId: string; activityType: string;
   dailyEntries: DailyEntry[]; media: ProofMedia[];
+  allEntries: DailyEntry[]; allMedia: ProofMedia[];   // [BTL-2026-10-26] unfiltered — PPT needs MTD
 }
 
 interface LeadReportRow {
@@ -258,27 +375,79 @@ export default function AnalyticsDashboard() {
   const [proposals, setProposals] = useState<ProposalResponse[]>([]);
   const [loading,   setLoading]   = useState(true);
   const [error,     setError]     = useState<string|null>(null);
-  const [yearFilter, setYearFilter] = useState(String(CURRENT_YEAR));
-  const [monthFilter, setMonthFilter] = useState("All");
-  const [statusFilter, setStatusFilter] = useState("All");
+  // ── [BTL-2026-10-26c] header filters: multi-select (empty = All); Month & Year default to the current month ──
+  const [yearSel,   setYearSel]   = useState<string[]>([String(CURRENT_YEAR)]);
+  const [monthSel,  setMonthSel]  = useState<string[]>([MONTHS[new Date().getMonth()]]);
+  const [statusSel, setStatusSel] = useState<string[]>([]);
+  const [dealerStatusSel, setDealerStatusSel] = useState<string[]>([]);
+  const [isDealerInactive, setIsDealerInactive] =
+    useState<(code?: string | null, name?: string | null) => boolean>(() => () => false);
+  useEffect(() => {
+    fetchDealerStatus(instance).then((rows) => setIsDealerInactive(() => buildInactiveMatcher(rows))).catch(() => {});
+  }, [instance]);
+  // single-value views kept for the KPI cards / month bars (one selected = that value, else "All")
+  const one = (a: string[]) => (a.length === 1 ? a[0] : "All");
+  const yearFilter = one(yearSel), monthFilter = one(monthSel), statusFilter = one(statusSel);
+  const setMonthFilter  = (v: string) => setMonthSel(v === "All" ? [] : [v]);
+  const setStatusFilter = (v: string) => setStatusSel(v === "All" ? [] : [v]);
   const [activeTab,   setActiveTab]   = useState<"overview"|"region"|"activity"|"daily"|"budget"|"daily-activity"|"lead-report">("overview");
   const [activeKpi,    setActiveKpi]    = useState<string|null>(null);
   const [stateFilter,  setStateFilter]  = useState<string|null>(null);
   const [actFilter,    setActFilter]    = useState<string|null>(null);
   const [rsmFilter,    setRsmFilter]    = useState<string|null>(null);
   const [dealerFilter, setDealerFilter] = useState<string|null>(null);
-  const [highlightDay, setHighlightDay] = useState<string|null>(null);
   const [selectedDealerDaily, setSelectedDealerDaily] = useState<DailySummaryRow|null>(null);
   const [reportSubTab, setReportSubTab] = useState<"summary"|"dealer-daily">("summary");
   const [dailySearch, setDailySearch] = useState("");
-  const [dailyStateFilter, setDailyStateFilter] = useState("All");
-  const [dailyActivityTypeFilter, setDailyActivityTypeFilter] = useState("All");
-  const [anMediaViewer, setAnMediaViewer] = useState<{url:string;name:string;type:string|null}|null>(null);
-  // ── FIX: moved above the early loading/error returns below — this hook
-  // was previously declared AFTER `if (loading) return...` / `if (error) return...`,
-  // which violates React's Rules of Hooks (a hook must be called on every render,
-  // in the same order). That caused "Rendered more hooks than during the previous
-  // render" once loading flipped from true → false. ──
+  // ── [BTL-2026-10-26] Daily Activity Report filters: multi-select (empty = All) + custom date range ──
+  const [dailyStateSel,   setDailyStateSel]   = useState<string[]>([]);
+  const [dailyDealerSel,  setDailyDealerSel]  = useState<string[]>([]);
+  const [dailyActTypeSel, setDailyActTypeSel] = useState<string[]>([]);
+  const [dailyFrom,       setDailyFrom]       = useState(() => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,"0")}-01`; });   // yyyy-MM-dd, "" = no lower bound
+  const [dailyTo,         setDailyTo]         = useState(() => { const t = new Date(); return `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,"0")}-${String(t.getDate()).padStart(2,"0")}`; });   // yyyy-MM-dd, "" = no upper bound
+  const [pptBusy,         setPptBusy]         = useState<string | null>(null);
+  const dailyRangeActive = !!(dailyFrom || dailyTo);
+  const toLocalIso = (s: string) => {
+    const d = new Date(s);
+    if (isNaN(d.getTime())) return (s || "").slice(0, 10);
+    return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+  };
+  const inDailyRange = (iso: string) => {
+    const d = (iso || "").slice(0, 10);
+    const lo = dailyFrom && dailyTo && dailyFrom > dailyTo ? dailyTo : dailyFrom;
+    const hi = dailyFrom && dailyTo && dailyFrom > dailyTo ? dailyFrom : dailyTo;
+    return (!lo || d >= lo) && (!hi || d <= hi);
+  };
+  // ── [BTL-2026-10-31] keep the Daily Activity From–To in step with the header Year / Month ──
+  //    one month  → 1st … last day of that month (today if it is the running month)
+  //    many months→ 1st of the earliest … last day of the latest selected month
+  //    no month   → the whole selected year(s);  nothing selected → no date limit
+  useEffect(() => {
+    const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+    const today = new Date();
+    const yrs = yearSel.map(Number).filter(Boolean);
+    const mIdx = monthSel.map(m => MONTHS.indexOf(m)).filter(i => i >= 0);
+    if (!yrs.length && !mIdx.length) { setDailyFrom(""); setDailyTo(""); return; }
+    const yMin = yrs.length ? Math.min(...yrs) : today.getFullYear();
+    const yMax = yrs.length ? Math.max(...yrs) : today.getFullYear();
+    const from = new Date(yMin, mIdx.length ? Math.min(...mIdx) : 0, 1);
+    let to     = new Date(yMax, mIdx.length ? Math.max(...mIdx) + 1 : 12, 0);
+    if (to > today && from <= today) to = today;   // running month → up to today
+    setDailyFrom(iso(from));
+    setDailyTo(iso(to));
+  }, [monthSel, yearSel]);
+  const dailyRowMatches = useMemo(() => (row: DailySummaryRow) => {
+    if (dailyStateSel.length   && !dailyStateSel.includes(row.state))         return false;
+    if (dailyDealerSel.length  && !dailyDealerSel.includes(row.dealer))       return false;
+    if (dailyActTypeSel.length && !dailyActTypeSel.includes(row.activityType)) return false;
+    if (dailySearch) {
+      const q = dailySearch.toLowerCase();
+      return (row.dealer+row.location+row.state+row.bgMember).toLowerCase().includes(q);
+    }
+    return true;
+  }, [dailyStateSel, dailyDealerSel, dailyActTypeSel, dailySearch]);
+  const [anGallery, setAnGallery] = useState<{ items: ProofMedia[]; index: number; title: string } | null>(null);   // [BTL-2026-10-27b]
+  // ── Hooks must stay ABOVE the early loading / error returns (Rules of Hooks) ──
   const [manualRetailTargets, setManualRetailTargets] = useState<Record<string,string>>({});
   const [lmsLeadReport,        setLmsLeadReport]        = useState<LeadReportApiRow[]|null>(null);
   const [lmsLeadReportLoading, setLmsLeadReportLoading] = useState(false);
@@ -324,9 +493,10 @@ export default function AnalyticsDashboard() {
 
   // ── Filtered proposals ──────────────────────────────────────────────────────
   const filtered = useMemo(() => proposals.filter(p => {
-    if (yearFilter   !== "All"  && (p as any).year !== yearFilter)   return false;
-    if (monthFilter  !== "All"  && p.month  !== monthFilter)          return false;
-    if (statusFilter !== "All"  && p.status !== statusFilter)         return false;
+    if (yearSel.length   && !yearSel.includes(String((p as any).year ?? ""))) return false;
+    if (monthSel.length  && !monthSel.includes(p.month)) return false;
+    if (statusSel.length && !statusSel.includes(p.status)) return false;
+    if (dealerStatusSel.length && !dealerStatusSel.includes(isDealerInactive((p as any).dealerCode, p.dealerName) ? "Inactive" : "Active")) return false;
     if (stateFilter  !== null   && p.state  !== stateFilter)          return false;
     if (rsmFilter    !== null   && p.rsmName !== rsmFilter)           return false;
     if (dealerFilter !== null   && p.dealerName !== dealerFilter)     return false;
@@ -336,9 +506,15 @@ export default function AnalyticsDashboard() {
       else { if (!p.activities.some(a => a.activityType === actFilter)) return false; }
     }
     return true;
-  }), [proposals, yearFilter, monthFilter, statusFilter, stateFilter, rsmFilter, dealerFilter, actFilter]);
+  }), [proposals, yearSel, monthSel, statusSel, dealerStatusSel, isDealerInactive, stateFilter, rsmFilter, dealerFilter, actFilter]);
 
   const approved  = useMemo(() => filtered.filter(p => p.status === "Approved"),  [filtered]);
+  // [BTL-2026-10-26c] Daily Activity Report uses its own date range, so it ignores the header Month / Year / Status
+  const approvedAnyPeriod = useMemo(() => proposals.filter((p) => p.status === "Approved" &&
+    (!stateFilter || p.state === stateFilter) && (!rsmFilter || p.rsmName === rsmFilter) &&
+    (!dealerFilter || p.dealerName === dealerFilter) &&
+    (!dealerStatusSel.length || dealerStatusSel.includes(isDealerInactive((p as any).dealerCode, p.dealerName) ? "Inactive" : "Active"))),
+    [proposals, stateFilter, rsmFilter, dealerFilter, dealerStatusSel, isDealerInactive]);
   const pending   = useMemo(() => filtered.filter(p => p.status === "Pending"),   [filtered]);
   const rejected  = useMemo(() => filtered.filter(p => p.status === "Rejected"),  [filtered]);
   const revision  = useMemo(() => filtered.filter(p => p.status === "NeedsRevision"), [filtered]);
@@ -419,9 +595,7 @@ export default function AnalyticsDashboard() {
     const map: Record<string,ActivityRow> = {};
     for (const p of filtered) {
       for (const a of p.activities) {
-        // ── FIX: when ATL/BTL KPI filter is active, only include activities
-        // matching that category — previously the whole proposal was kept
-        // if ANY activity matched, letting the other category leak through. ──
+        // when ATL/BTL KPI filter is active, only include activities matching that category
         if (actFilter === "ATL_FILTER" && (a as any).category !== "ATL") continue;
         if (actFilter === "BTL_FILTER" && (a as any).category === "ATL") continue;
 
@@ -460,14 +634,16 @@ export default function AnalyticsDashboard() {
 
   // ── Daily Activity Summary (same as DashboardPage) ─────────────────────────
   const liveDailySummary = useMemo((): DailySummaryRow[] => {
-    const approvedProposals = approved;
+    const approvedProposals = approvedAnyPeriod;
     const rows: DailySummaryRow[] = [];
     let sr = 1;
     for (const p of approvedProposals) {
       for (const a of p.activities) {
         const dailyData = (a as any).dailyData;
-        let entries: DailyEntry[] = [];
-        if (dailyData) { try { entries = JSON.parse(dailyData); } catch {} }
+        let allEntries: DailyEntry[] = [];
+        if (dailyData) { try { allEntries = JSON.parse(dailyData); } catch {} }
+        // [BTL-2026-10-26] custom date range — rows, totals and the dealer sheet use only days inside the range
+        const entries = allEntries.filter(e => inDailyRange(e.date));
 
         const totalEnqPlanned = entries.reduce((s,e)=>s+(e.enquiryPlanned||0),0);
         const totalEnqActual  = entries.reduce((s,e)=>s+(e.enquiryActual||0),0);
@@ -479,11 +655,13 @@ export default function AnalyticsDashboard() {
         const totalLmsLeads   = entries.reduce((s,e)=>s+((e as any).lmsLeads||0),0);
 
         const rawMedia = (a as any).mediaFiles ?? [];
-        const media: ProofMedia[] = rawMedia.map((m: any) => ({
+        const allMedia: ProofMedia[] = rawMedia.map((m: any) => ({
           id: m.id, fileUrl: m.fileUrl, fileName: m.fileName, fileType: m.fileType ?? null,
           capturedAt: m.capturedAt ?? new Date().toISOString(),
           latitude: m.latitude ?? null, longitude: m.longitude ?? null,
         }));
+        const media = allMedia.filter(m => inDailyRange(toLocalIso(m.capturedAt)));
+        if (dailyRangeActive && entries.length === 0 && media.length === 0) continue;   // [BTL-2026-10-26]
 
         const canopy = (a as any).qty || 1;
         const totalSetupCount = entries.reduce((s,e)=>s+((e as any).setupCount||0),0);
@@ -494,11 +672,7 @@ export default function AnalyticsDashboard() {
         const retailMtdActivityVal = lastMtdActivity?.retailMtdActivity ?? 0;
         const lastClosingStock = [...entries].reverse().find(e=>((e as any).closingStock||0)>0) as any;
         const closingStockVal = lastClosingStock?.closingStock ?? 0;
-        // ── Retail MTD and Retail Rate/Canopy are MANUAL, per-day open input
-        // fields in ApproverDashboard (entry.retailMtd / entry.retailRatePerCanopy)
-        // — not computed from retailActual or setupCount. Read the latest
-        // non-zero manually-entered value, matching ApproverDashboard's own
-        // footer logic. ──
+        // Retail MTD and Retail Rate/Canopy are MANUAL per-day fields — latest non-zero value
         const lastRetailMtd = [...entries].reverse().find(e=>((e as any).retailMtd||0)>0) as any;
         const retailMtdVal = lastRetailMtd?.retailMtd ?? 0;
         const lastRetailRate = [...entries].reverse().find(e=>((e as any).retailRatePerCanopy||0)>0) as any;
@@ -525,18 +699,18 @@ export default function AnalyticsDashboard() {
           leads: totalLmsLeads, punched: totalPunched,
           gap: totalLmsLeads - totalPunched,
           convPct: totalLmsLeads > 0 ? Math.round((retailMtdActivityVal/totalLmsLeads)*100) : 0,
-          photos: media.length,
+          photos: media.filter(m => isImageType(m.fileType) || isVideoType(m.fileType)).length,   // [BTL-2026-10-27b]
           proposalId: p.id, activityId: a.id, activityType: a.activityType,
-          dailyEntries: entries, media,
+          dailyEntries: entries, media, allEntries, allMedia,
         } as DailySummaryRow & { photos: number });
         sr++;
       }
     }
     return rows;
-  }, [approved]);
+  }, [approvedAnyPeriod, dailyFrom, dailyTo]);
 
   const dsTotals = useMemo(() => {
-    const src = liveDailySummary;
+    const src = liveDailySummary.filter(dailyRowMatches);
     const totalCanopy  = src.reduce((s, r) => s + r.canopy, 0);
     const totalSetupCount = src.reduce((s, r) => s + (r.setupCount||0), 0);
     const totalEnqAct  = src.reduce((s, r) => s + r.enquiryActual, 0);
@@ -565,7 +739,7 @@ export default function AnalyticsDashboard() {
       gap:            src.reduce((s, r) => s + r.gap, 0),
       convPct:        src.reduce((s, r) => s + (r.convPct||0), 0),
     };
-  }, [liveDailySummary]);
+  }, [liveDailySummary, dailyRowMatches]);
 
   // ── RSM-wise aggregation ─────────────────────────────────────────────────────
   const rsmRows = useMemo(() => {
@@ -601,15 +775,13 @@ export default function AnalyticsDashboard() {
     return ["All", ...types];
   }, [liveDailySummary]);
 
-  const filteredDailySummary = useMemo(() => liveDailySummary.filter(row => {
-    if (dailyStateFilter !== "All" && row.state !== dailyStateFilter) return false;
-    if (dailyActivityTypeFilter !== "All" && row.activityType !== dailyActivityTypeFilter) return false;
-    if (dailySearch) {
-      const q = dailySearch.toLowerCase();
-      return (row.dealer+row.location+row.state+row.bgMember).toLowerCase().includes(q);
-    }
-    return true;
-  }), [liveDailySummary, dailySearch, dailyStateFilter, dailyActivityTypeFilter]);
+  const filteredDailySummary = useMemo(
+    () => liveDailySummary.filter(dailyRowMatches), [liveDailySummary, dailyRowMatches]);   // [BTL-2026-10-26]
+  const dailyStateOptions = useMemo(
+    () => Array.from(new Set(liveDailySummary.map(r => r.state).filter(Boolean))).sort(), [liveDailySummary]);
+  const dailyDealerOptions = useMemo(() => Array.from(new Set(liveDailySummary
+    .filter(r => !dailyStateSel.length || dailyStateSel.includes(r.state))
+    .map(r => r.dealer).filter(Boolean))).sort(), [liveDailySummary, dailyStateSel]);
 
   const maxDealerBudget = Math.max(...dealerRows.map(r => r.budget), 1);
 
@@ -670,6 +842,110 @@ export default function AnalyticsDashboard() {
     });
   }, [stateRows, lmsLeadReport, approved, manualRetailTargets]);
 
+  // ── [BTL-2026-10-28] Lead Report table rows (same formulas as before; moved out of the
+  //    JSX so the table can be sorted and paged). BTL MTD-A falls back to the
+  //    post-activity estimate when LMS has no row for the state. ──
+  const leadTableRows = useMemo((): LeadReportRow[] => {
+    const totalPunchedAll = dailyAgg.reduce((s,d)=>s+d.leadsPunched,0);
+    return leadReportExportRows.map((r) => {
+      const lmsRow = lmsLeadReport?.find(x => x.state === r.state);
+      if (lmsRow?.btlMtdAch != null) return r;
+      const sr = stateRows.find(x => x.state === r.state);
+      const btlMtdA = totalPunchedAll > 0 && sr ? Math.round(totalPunchedAll * (sr.lead / Math.max(totalLead,1))) : 0;
+      const totalReceived = r.totalReceived - r.btlMtdA + btlMtdA;
+      const variance = totalReceived - r.leadsMonthTarget;
+      return {
+        ...r, btlMtdA, totalReceived, variance,
+        achPct:    r.leadsMonthTarget>0 ? Math.round((totalReceived/r.leadsMonthTarget)*100) : 0,
+        achPctMtd: r.leadsMtdTarget>0   ? Math.round((totalReceived/r.leadsMtdTarget)*100)   : 0,
+        retailEnqPct: totalReceived>0 ? Math.round((r.mtdRetailAchieved/totalReceived)*100) : 0,
+      };
+    });
+  }, [leadReportExportRows, lmsLeadReport, stateRows, dailyAgg, totalLead]);
+
+  // ── [BTL-2026-10-28] extra columns needed for sorting the Region / Activity / Budget tables ──
+  const regionRows = useMemo(() => stateRows.map((r) => ({
+    ...r,
+    pendingCount:   filtered.filter(p => p.state===r.state && p.status==="Pending").length,
+    approvedBudget: filtered.filter(p => p.state===r.state && p.status==="Approved").reduce((s,p) => s+p.totalBudget,0),
+    rate:           pct(r.approved, r.proposals),
+  })), [stateRows, filtered]);
+  const totalAllActBudget = activityRows.reduce((s,a) => s+a.budget,0);
+  const activityTableRows = useMemo(() => activityRows.map((r) => ({
+    ...r, share: pct(r.budget, totalAllActBudget), cac: r.retail > 0 ? Math.round(r.budget / r.retail) : 0,
+  })), [activityRows, totalAllActBudget]);
+  const monthTableRows = useMemo(() => monthRows.filter(r => r.proposals > 0).map((r) => ({
+    ...r, monthIdx: MONTHS.indexOf(r.month),
+    cpl: r.lead > 0 ? Math.round(r.budget / r.lead) : 0,
+    cac: r.retail > 0 ? Math.round(r.budget / r.retail) : 0,
+  })), [monthRows]);
+  const topStateRows = useMemo(() => stateRows.slice(0, 8), [stateRows]);
+
+  // ── [BTL-2026-10-28] one sort + page state per table ──
+  const headerFilterKey = [yearSel, monthSel, statusSel, dealerStatusSel, stateFilter, rsmFilter, dealerFilter, actFilter];
+  const topStateTbl = useSortPage(topStateRows, useMemo(() => byKeys<StateRow>(["state","proposals","approved","budget","lead","retail","cac"]), []),
+    { storageKey: "an_top_states", pageSize: 100 });
+  const regionTbl = useSortPage(regionRows,
+    useMemo(() => byKeys<(typeof regionRows)[number]>(["state","proposals","approved","pendingCount","budget","approvedBudget","lead","retail","cac","rate"]), []),
+    { storageKey: "an_region", pageSize: 25, resetOn: headerFilterKey });
+  const actTbl = useSortPage(activityTableRows,
+    useMemo(() => byKeys<(typeof activityTableRows)[number]>(["name","count","atl","btl","share","budget","lead","retail","cac"]), []),
+    { storageKey: "an_activity", pageSize: 25, resetOn: headerFilterKey });
+  const monthTbl = useSortPage(monthTableRows,
+    useMemo(() => byKeys<(typeof monthTableRows)[number]>(["monthIdx","proposals","budget","lead","retail","cpl","cac"]), []),
+    { storageKey: "an_month", pageSize: 25, resetOn: headerFilterKey });
+  const dsTbl = useSortPage(filteredDailySummary,
+    useMemo(() => byKeys<DailySummaryRow>(["sr","dealer","activityType","location","state","setupCount","enquiryPlanned","enquiryActual","perCanopy","hot",
+      "trPlanned","trActual","trPerCanopy","bookToday","bookInHand","retailToday","retailMtdAct","retailMtd","retailRatePerCanopy",
+      "activityDay","closingStock","leads","punched","gap","convPct","photos"]), []),
+    { storageKey: "an_daily", pageSize: 25, resetOn: [dailySearch, dailyStateSel, dailyDealerSel, dailyActTypeSel, dailyFrom, dailyTo] });
+  const ddTbl = useSortPage<DailyEntry>(selectedDealerDaily?.dailyEntries ?? EMPTY_ENTRIES,
+    useMemo(() => byKeys<DailyEntry>(["date","openingStock","setupCount","enquiryPlanned","enquiryActual","walkIn","inLms","enquiryGap","enquiryHot","revisedHot",
+      "testDrivePlanned","testDriveActual","bookingActual","bookingInHand","retailMtdActivity","retailMtd"]), []),
+    { storageKey: "an_dealer_daily", pageSize: 50, resetOn: [selectedDealerDaily] });
+  const leadTbl = useSortPage(leadTableRows,
+    useMemo(() => byKeys<LeadReportRow>(["state","leadsMonthTarget","leadsMtdTarget","walkinTarget","walkinMtdT","walkinMtdA","btlTarget","btlMtdT","btlMtdA",
+      "referralTarget","referralMtdT","referralMtdA","atlTarget","atlMtdT","atlMtdA","digitalTarget","digitalMtdT","digitalMtdA",
+      "totalReceived","variance","achPct","achPctMtd","retailTarget","mtdRetailTarget","mtdRetailAchieved","mtdRetailAchPct","retailEnqPct"]), []),
+    { storageKey: "an_lead", pageSize: 50, resetOn: headerFilterKey });
+  const spOf = (t: { sortKey: string | null; sortDir: "asc" | "desc"; onSort: (k: string) => void }) =>
+    ({ sortKey: t.sortKey, sortDir: t.sortDir, onSort: t.onSort });
+
+  // ── [BTL-2026-10-26] Daily PPT — same format as "Project_Towns_<date>.pptx" ──
+  // Report day = "To" date (or today). Uses the State / Dealer / Activity filters.
+  // [BTL-2026-10-26b] same report as PPT, PDF (with photos) or Excel (with photos)
+  const exportDailyReport = async (format: "ppt" | "pdf" | "xlsx") => {
+    const t = new Date();
+    const today = `${t.getFullYear()}-${String(t.getMonth()+1).padStart(2,"0")}-${String(t.getDate()).padStart(2,"0")}`;
+    const reportDate = dailyTo || dailyFrom || today;
+    setPptBusy("Preparing…");
+    try {
+      const opts = {
+        reportDate,
+        activities: filteredDailySummary.map(r => ({
+          dealer: r.dealer, location: r.location, state: r.state, zone: r.zone, bgMember: r.bgMember,
+          activityType: r.activityType, entries: r.allEntries, media: r.allMedia,
+        })),
+        leadRows: leadReportExportRows.filter(lr => !dailyStateSel.length || dailyStateSel.includes(lr.state)),
+        resolveUrl: resolveMediaUrl,
+        assetBase: `${import.meta.env.BASE_URL ?? "/"}ppt-assets/`,
+        // [BTL-2026-10-27d] photos = EVERY photo captured inside the From–To range shown on screen
+        ...(dailyFrom || dailyTo ? {
+          photoFrom: dailyFrom && dailyTo && dailyFrom > dailyTo ? dailyTo : (dailyFrom || undefined),
+          photoTo:   dailyFrom && dailyTo && dailyFrom > dailyTo ? dailyFrom : (dailyTo || reportDate),
+        } : {}),
+        onProgress: (m: string) => setPptBusy(m),
+      };
+      if (format === "ppt") await buildDailyReportPpt(opts);
+      else if (format === "pdf") await buildDailyReportPdf(opts);
+      else await buildDailyReportExcel(opts);
+    } catch (e) {
+      alert(`Report could not be created: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setPptBusy(null);
+    }
+  };
+
   if (loading) return (
     <div className="an-loading">
       <div className="an-spinner"/>
@@ -713,23 +989,14 @@ export default function AnalyticsDashboard() {
           </div>
         </div>
         <div className="an-filters">
-          <select className="an-select" value={yearFilter} onChange={e => setYearFilter(e.target.value)}>
-            {years.map(y => <option key={y} value={y}>{y === "All" ? "All Years" : y}</option>)}
-          </select>
-          <select className="an-select" value={monthFilter} onChange={e => setMonthFilter(e.target.value)}>
-            <option value="All">All Months</option>
-            {MONTHS.map(m => <option key={m} value={m}>{m}</option>)}
-          </select>
-          <select className="an-select" value={statusFilter} onChange={e => setStatusFilter(e.target.value)}>
-            <option value="All">All Statuses</option>
-            <option value="Approved">Approved</option>
-            <option value="Pending">Pending</option>
-            <option value="Rejected">Rejected</option>
-            <option value="NeedsRevision">Needs Revision</option>
-          </select>
-          {(yearFilter !== "All" || monthFilter !== "All" || statusFilter !== "All" || stateFilter || rsmFilter || dealerFilter || actFilter) && (
+          {/* [BTL-2026-10-26c] multi-select header filters */}
+          <MultiSelectDropdown label="Years" options={Array.from(new Set([...years.filter(y=>y!=="All"), String(CURRENT_YEAR)])).sort()} value={yearSel} onChange={setYearSel} width={120}/>
+          <MultiSelectDropdown label="Months" options={MONTHS} value={monthSel} onChange={setMonthSel} width={150}/>
+          <MultiSelectDropdown label="Statuses" options={["Approved","Pending","Rejected","NeedsRevision"]} value={statusSel} onChange={setStatusSel} width={150}/>
+          <MultiSelectDropdown label="Dealer Status" options={["Active","Inactive"]} value={dealerStatusSel} onChange={setDealerStatusSel} width={150}/>
+          {(yearSel.length > 0 || monthSel.length > 0 || statusSel.length > 0 || dealerStatusSel.length > 0 || stateFilter || rsmFilter || dealerFilter || actFilter) && (
             <button className="an-clear" onClick={() => {
-              setYearFilter(String(CURRENT_YEAR)); setMonthFilter("All"); setStatusFilter("All");
+              setYearSel([]); setMonthSel([]); setStatusSel([]); setDealerStatusSel([]);
               setStateFilter(null); setRsmFilter(null); setDealerFilter(null); setActFilter(null);
             }}>
               Clear all ✕
@@ -827,24 +1094,29 @@ export default function AnalyticsDashboard() {
 
           {/* Top states + top activities */}
           <div className="an-row-2">
-            <Section title="Top States by Budget" subtitle={`${stateRows.length} total states`}>
+            <Section title="Top States by Budget" subtitle={`${stateRows.length} total states · click a header to sort the top 8`}>
               <table className="an-table">
                 <thead><tr>
-                  <th>State</th><th>Proposals</th><th>Approved</th>
-                  <th>Budget</th><th>Lead</th><th>Retail</th><th>CAC</th>
+                  <SortTh k="state"     label="State"     {...spOf(topStateTbl)}/>
+                  <SortTh k="proposals" label="Proposals" align="center" {...spOf(topStateTbl)}/>
+                  <SortTh k="approved"  label="Approved"  align="center" {...spOf(topStateTbl)}/>
+                  <SortTh k="budget"    label="Budget"    align="right"  {...spOf(topStateTbl)}/>
+                  <SortTh k="lead"      label="Lead"      align="center" {...spOf(topStateTbl)}/>
+                  <SortTh k="retail"    label="Retail"    align="center" {...spOf(topStateTbl)}/>
+                  <SortTh k="cac"       label="CAC"       align="right"  {...spOf(topStateTbl)}/>
                 </tr></thead>
                 <tbody>
-                  {stateRows.slice(0,8).map(r => { const isSt=stateFilter===r.state; return (
+                  {topStateTbl.pageRows.map(r => { const isSt=stateFilter===r.state; return (
                     <tr key={r.state} onClick={()=>toggleFilter(stateFilter,r.state,setStateFilter)} className="an-tr-click" style={{ background:isSt?"#eff6ff":undefined,outline:isSt?"2px solid #2563eb":"none" }} title={`Drill into ${r.state}`}>
                       <td className="an-td-bold">{r.state}</td>
                       <td className="an-td-center">{r.proposals}</td>
                       <td className="an-td-center">
                         <span style={{ color:"#16a34a",fontWeight:700 }}>{r.approved}</span>
                       </td>
-                      <td className="an-td-right an-td-bold">{inrL(r.budget)}</td>
+                      <td className="an-td-right an-td-bold" style={{ whiteSpace:"nowrap" }}>{inrL(r.budget)}</td>
                       <td className="an-td-center">{r.lead}</td>
                       <td className="an-td-center">{r.retail}</td>
-                      <td className="an-td-right" style={{ color: r.cac > 4000 ? "#dc2626" : "#374151", fontWeight: r.cac > 4000 ? 700 : 400 }}>
+                      <td className="an-td-right" style={{ whiteSpace:"nowrap", color: r.cac > 4000 ? "#dc2626" : "#374151", fontWeight: r.cac > 4000 ? 700 : 400 }}>
                         {inrL(r.cac)}
                         {r.cac > 4000 && " ⚠"}
                       </td>
@@ -891,31 +1163,37 @@ export default function AnalyticsDashboard() {
       ════════════════════════════════════════════════════════════════════════ */}
       {activeTab === "region" && (
         <>
-          <Section title="State-wise Performance" subtitle={`${stateRows.length} states · all metrics`}>
-            <div className="an-table-wrap">
+          <Section title="State-wise Performance" subtitle={`${stateRows.length} states · all metrics · click a header to sort`}>
+            <Pager page={regionTbl.page} pageSize={regionTbl.pageSize} total={regionTbl.total} onPage={regionTbl.setPage} onPageSize={regionTbl.setPageSize}/>
+            <div className="an-table-wrap" id="an-region-wrap">
               <table className="an-table an-table-full">
                 <thead><tr>
-                  <th>#</th><th>State</th><th>Proposals</th><th>Approved</th>
-                  <th>Pending</th><th>Budget</th><th>Approved Budget</th>
-                  <th>Lead Target</th><th>Retail Target</th><th>CAC</th>
-                  <th>Approval Rate</th>
+                  <th>#</th>
+                  <SortTh k="state"          label="State"           {...spOf(regionTbl)}/>
+                  <SortTh k="proposals"      label="Proposals"       align="center" {...spOf(regionTbl)}/>
+                  <SortTh k="approved"       label="Approved"        align="center" {...spOf(regionTbl)}/>
+                  <SortTh k="pendingCount"   label="Pending"         align="center" {...spOf(regionTbl)}/>
+                  <SortTh k="budget"         label="Budget"          align="right"  {...spOf(regionTbl)}/>
+                  <SortTh k="approvedBudget" label="Approved Budget" align="right"  {...spOf(regionTbl)}/>
+                  <SortTh k="lead"           label="Lead Target"     align="center" {...spOf(regionTbl)}/>
+                  <SortTh k="retail"         label="Retail Target"   align="center" {...spOf(regionTbl)}/>
+                  <SortTh k="cac"            label="CAC"             align="right"  {...spOf(regionTbl)}/>
+                  <SortTh k="rate"           label="Approval Rate"   {...spOf(regionTbl)}/>
                 </tr></thead>
                 <tbody>
-                  {stateRows.map((r,i) => { const isSt2=stateFilter===r.state; const approvedBudget = filtered.filter(p => p.state===r.state && p.status==="Approved").reduce((s,p) => s+p.totalBudget,0);
-                    const statePending   = filtered.filter(p => p.state===r.state && p.status==="Pending").length;
-                    const rate = pct(r.approved, r.proposals);
+                  {regionTbl.pageRows.map((r,i) => { const isSt2=stateFilter===r.state; const rate = r.rate;
                     return (
                       <tr key={r.state} onClick={()=>toggleFilter(stateFilter,r.state,setStateFilter)} className="an-tr-click" style={{ background:isSt2?"#eff6ff":undefined }} title={`Drill: ${r.state}`}>
-                        <td className="an-td-muted">{i+1}</td>
+                        <td className="an-td-muted">{(regionTbl.page-1)*regionTbl.pageSize+i+1}</td>
                         <td className="an-td-bold">{r.state}</td>
                         <td className="an-td-center">{r.proposals}</td>
                         <td className="an-td-center" style={{ color:"#16a34a",fontWeight:700 }}>{r.approved}</td>
-                        <td className="an-td-center" style={{ color:"#f59e0b" }}>{statePending}</td>
-                        <td className="an-td-right an-td-bold">{inrL(r.budget)}</td>
-                        <td className="an-td-right" style={{ color:"#16a34a" }}>{inrL(approvedBudget)}</td>
+                        <td className="an-td-center" style={{ color:"#f59e0b" }}>{r.pendingCount}</td>
+                        <td className="an-td-right an-td-bold" style={{ whiteSpace:"nowrap" }}>{inrL(r.budget)}</td>
+                        <td className="an-td-right" style={{ color:"#16a34a", whiteSpace:"nowrap" }}>{inrL(r.approvedBudget)}</td>
                         <td className="an-td-center">{r.lead}</td>
                         <td className="an-td-center">{r.retail}</td>
-                        <td className="an-td-right" style={{ color:r.cac>4000?"#dc2626":"#374151", fontWeight:r.cac>4000?700:400 }}>
+                        <td className="an-td-right" style={{ whiteSpace:"nowrap", color:r.cac>4000?"#dc2626":"#374151", fontWeight:r.cac>4000?700:400 }}>
                           {inrL(r.cac)}{r.cac>4000?" ⚠":""}
                         </td>
                         <td>
@@ -934,16 +1212,17 @@ export default function AnalyticsDashboard() {
                     <td className="an-td-center" style={{ fontWeight:700 }}>{filtered.length}</td>
                     <td className="an-td-center" style={{ fontWeight:700,color:"#16a34a" }}>{approved.length}</td>
                     <td className="an-td-center" style={{ fontWeight:700,color:"#f59e0b" }}>{pending.length}</td>
-                    <td className="an-td-right" style={{ fontWeight:700 }}>{inrL(totalBudget)}</td>
-                    <td className="an-td-right" style={{ fontWeight:700,color:"#16a34a" }}>{inrL(approvedBudget)}</td>
+                    <td className="an-td-right" style={{ fontWeight:700, whiteSpace:"nowrap" }}>{inrL(totalBudget)}</td>
+                    <td className="an-td-right" style={{ fontWeight:700,color:"#16a34a", whiteSpace:"nowrap" }}>{inrL(approvedBudget)}</td>
                     <td className="an-td-center" style={{ fontWeight:700 }}>{totalLead}</td>
                     <td className="an-td-center" style={{ fontWeight:700 }}>{totalRetail}</td>
-                    <td className="an-td-right" style={{ fontWeight:700 }}>{inrL(avgCac)}</td>
+                    <td className="an-td-right" style={{ fontWeight:700, whiteSpace:"nowrap" }}>{inrL(avgCac)}</td>
                     <td style={{ fontWeight:700,color:"#16a34a" }}>{approvalRate}%</td>
                   </tr>
                 </tfoot>
               </table>
             </div>
+            {regionTbl.total > regionTbl.pageSize && <Pager page={regionTbl.page} pageSize={regionTbl.pageSize} total={regionTbl.total} onPage={regionTbl.setPage} onPageSize={regionTbl.setPageSize} scrollTo="#an-region-wrap"/>}
           </Section>
 
           {/* RSM-wise */}
@@ -995,21 +1274,27 @@ export default function AnalyticsDashboard() {
             })()}
           </div>
 
-          <Section title="Activity Type Breakdown" subtitle="Budget, count and lead/retail by activity">
-            <div className="an-table-wrap">
+          <Section title="Activity Type Breakdown" subtitle="Budget, count and lead/retail by activity · click a header to sort">
+            <Pager page={actTbl.page} pageSize={actTbl.pageSize} total={actTbl.total} onPage={actTbl.setPage} onPageSize={actTbl.setPageSize}/>
+            <div className="an-table-wrap" id="an-activity-wrap">
               <table className="an-table an-table-full">
                 <thead><tr>
-                  <th>#</th><th>Activity Name</th><th>Count</th>
-                  <th>ATL</th><th>BTL</th>
-                  <th>Budget Share</th><th>Total Budget</th>
-                  <th>Lead Target</th><th>Retail Target</th><th>CAC</th>
+                  <th>#</th>
+                  <SortTh k="name"   label="Activity Name" {...spOf(actTbl)}/>
+                  <SortTh k="count"  label="Count"         align="center" {...spOf(actTbl)}/>
+                  <SortTh k="atl"    label="ATL"           align="center" {...spOf(actTbl)}/>
+                  <SortTh k="btl"    label="BTL"           align="center" {...spOf(actTbl)}/>
+                  <SortTh k="share"  label="Budget Share"  {...spOf(actTbl)}/>
+                  <SortTh k="budget" label="Total Budget"  align="right"  {...spOf(actTbl)}/>
+                  <SortTh k="lead"   label="Lead Target"   align="center" {...spOf(actTbl)}/>
+                  <SortTh k="retail" label="Retail Target" align="center" {...spOf(actTbl)}/>
+                  <SortTh k="cac"    label="CAC"           align="right"  {...spOf(actTbl)}/>
                 </tr></thead>
                 <tbody>
-                  {activityRows.map((r,i) => { const isAct2=actFilter===r.name; const totalAllBudget = activityRows.reduce((s,a) => s+a.budget,0);
-                    const cac = r.retail > 0 ? Math.round(r.budget / r.retail) : 0;
+                  {actTbl.pageRows.map((r,i) => { const isAct2=actFilter===r.name; const cac = r.cac;
                     return (
                       <tr key={r.name} onClick={()=>toggleFilter(actFilter,r.name,setActFilter)} className="an-tr-click" style={{ background:isAct2?"#eff6ff":undefined }} title={`Drill: ${r.name}`}>
-                        <td className="an-td-muted">{i+1}</td>
+                        <td className="an-td-muted">{(actTbl.page-1)*actTbl.pageSize+i+1}</td>
                         <td className="an-td-bold">{r.name}</td>
                         <td className="an-td-center">{r.count}</td>
                         <td className="an-td-center">
@@ -1020,14 +1305,14 @@ export default function AnalyticsDashboard() {
                         </td>
                         <td>
                           <div style={{ display:"flex",alignItems:"center",gap:6 }}>
-                            <Bar value={r.budget} max={totalAllBudget} color="#2563eb" height={6}/>
-                            <span style={{ fontSize:11,color:"#64748b",minWidth:30 }}>{pct(r.budget,totalAllBudget)}%</span>
+                            <Bar value={r.budget} max={totalAllActBudget} color="#2563eb" height={6}/>
+                            <span style={{ fontSize:11,color:"#64748b",minWidth:30 }}>{r.share}%</span>
                           </div>
                         </td>
-                        <td className="an-td-right an-td-bold">{inrL(r.budget)}</td>
+                        <td className="an-td-right an-td-bold" style={{ whiteSpace:"nowrap" }}>{inrL(r.budget)}</td>
                         <td className="an-td-center">{r.lead}</td>
                         <td className="an-td-center">{r.retail}</td>
-                        <td className="an-td-right" style={{ color:cac>4000?"#dc2626":"#374151",fontWeight:cac>4000?700:400 }}>
+                        <td className="an-td-right" style={{ whiteSpace:"nowrap", color:cac>4000?"#dc2626":"#374151",fontWeight:cac>4000?700:400 }}>
                           {inrL(cac)}{cac>4000?" ⚠":""}
                         </td>
                       </tr>
@@ -1036,6 +1321,7 @@ export default function AnalyticsDashboard() {
                 </tbody>
               </table>
             </div>
+            {actTbl.total > actTbl.pageSize && <Pager page={actTbl.page} pageSize={actTbl.pageSize} total={actTbl.total} onPage={actTbl.setPage} onPageSize={actTbl.setPageSize} scrollTo="#an-activity-wrap"/>}
           </Section>
 
           {/* Top dealers */}
@@ -1077,17 +1363,24 @@ export default function AnalyticsDashboard() {
           </div>
 
           {/* Month budget table */}
-          <Section title="Month-wise Budget Analysis" subtitle="Budget and lead breakdown per month">
+          <Section title="Month-wise Budget Analysis" subtitle="Budget and lead breakdown per month · click a header to sort">
+            <Pager page={monthTbl.page} pageSize={monthTbl.pageSize} total={monthTbl.total} onPage={monthTbl.setPage} onPageSize={monthTbl.setPageSize}/>
             <div className="an-table-wrap">
               <table className="an-table an-table-full">
                 <thead><tr>
-                  <th>Month</th><th>Proposals</th><th>Budget Share</th>
-                  <th>Total Budget</th><th>Lead Target</th><th>Retail Target</th><th>CPL</th><th>CAC</th>
+                  <SortTh k="monthIdx"  label="Month"         {...spOf(monthTbl)}/>
+                  <SortTh k="proposals" label="Proposals"     align="center" {...spOf(monthTbl)}/>
+                  <SortTh k="budget"    label="Budget Share"  {...spOf(monthTbl)}/>
+                  <SortTh k="budget"    label="Total Budget"  align="right"  {...spOf(monthTbl)}/>
+                  <SortTh k="lead"      label="Lead Target"   align="center" {...spOf(monthTbl)}/>
+                  <SortTh k="retail"    label="Retail Target" align="center" {...spOf(monthTbl)}/>
+                  <SortTh k="cpl"       label="CPL"           align="right"  {...spOf(monthTbl)}/>
+                  <SortTh k="cac"       label="CAC"           align="right"  {...spOf(monthTbl)}/>
                 </tr></thead>
                 <tbody>
-                  {monthRows.filter(r => r.proposals > 0).map(r => { const isMon2=monthFilter===r.month;
-                    const cpl = r.lead > 0 ? Math.round(r.budget / r.lead) : 0;
-                    const cac = r.retail > 0 ? Math.round(r.budget / r.retail) : 0;
+                  {monthTbl.pageRows.map(r => { const isMon2=monthFilter===r.month;
+                    const cpl = r.cpl;
+                    const cac = r.cac;
                     return (
                       <tr key={r.month} onClick={()=>setMonthFilter(isMon2?"All":r.month)} className="an-tr-click" style={{ background:isMon2?"#eff6ff":undefined }} title={`Drill: ${r.month}`}>
                         <td className="an-td-bold">{r.month}</td>
@@ -1098,11 +1391,11 @@ export default function AnalyticsDashboard() {
                             <span style={{ fontSize:11,color:"#64748b",minWidth:30 }}>{pct(r.budget,totalBudget)}%</span>
                           </div>
                         </td>
-                        <td className="an-td-right an-td-bold">{inrL(r.budget)}</td>
+                        <td className="an-td-right an-td-bold" style={{ whiteSpace:"nowrap" }}>{inrL(r.budget)}</td>
                         <td className="an-td-center">{r.lead}</td>
                         <td className="an-td-center">{r.retail}</td>
-                        <td className="an-td-right" style={{ color:"#7c3aed" }}>{inrL(cpl)}</td>
-                        <td className="an-td-right" style={{ color:cac>4000?"#dc2626":"#374151",fontWeight:cac>4000?700:400 }}>
+                        <td className="an-td-right" style={{ color:"#7c3aed", whiteSpace:"nowrap" }}>{inrL(cpl)}</td>
+                        <td className="an-td-right" style={{ whiteSpace:"nowrap", color:cac>4000?"#dc2626":"#374151",fontWeight:cac>4000?700:400 }}>
                           {inrL(cac)}{cac>4000?" ⚠":""}
                         </td>
                       </tr>
@@ -1114,13 +1407,13 @@ export default function AnalyticsDashboard() {
                     <td style={{ fontWeight:800,padding:"8px 12px" }}>TOTAL</td>
                     <td className="an-td-center" style={{ fontWeight:700 }}>{filtered.length}</td>
                     <td/>
-                    <td className="an-td-right" style={{ fontWeight:700 }}>{inrL(totalBudget)}</td>
+                    <td className="an-td-right" style={{ fontWeight:700, whiteSpace:"nowrap" }}>{inrL(totalBudget)}</td>
                     <td className="an-td-center" style={{ fontWeight:700 }}>{totalLead}</td>
                     <td className="an-td-center" style={{ fontWeight:700 }}>{totalRetail}</td>
-                    <td className="an-td-right" style={{ fontWeight:700,color:"#7c3aed" }}>
+                    <td className="an-td-right" style={{ fontWeight:700,color:"#7c3aed", whiteSpace:"nowrap" }}>
                       {inrL(totalLead>0?Math.round(totalBudget/totalLead):0)}
                     </td>
-                    <td className="an-td-right" style={{ fontWeight:700 }}>{inrL(avgCac)}</td>
+                    <td className="an-td-right" style={{ fontWeight:700, whiteSpace:"nowrap" }}>{inrL(avgCac)}</td>
                   </tr>
                 </tfoot>
               </table>
@@ -1164,36 +1457,61 @@ export default function AnalyticsDashboard() {
             placeholder="🔍 Search dealer, location, state…"
             style={{ flex:"1 1 220px",height:36,padding:"0 12px",border:"1.5px solid #e2e8f0",
               borderRadius:8,fontSize:13,outline:"none",fontFamily:"inherit" }}/>
-          <select value={dailyStateFilter} onChange={e=>setDailyStateFilter(e.target.value)}
-            style={{ height:36,padding:"0 10px",border:"1.5px solid #e2e8f0",borderRadius:8,
-              fontSize:12,fontFamily:"inherit",outline:"none" }}>
-            <option value="All">All States</option>
-            {stateRows.map(s=><option key={s.state} value={s.state}>{s.state}</option>)}
-          </select>
-          <select value={dailyActivityTypeFilter} onChange={e=>setDailyActivityTypeFilter(e.target.value)}
-            style={{ height:36,padding:"0 10px",border:"1.5px solid #e2e8f0",borderRadius:8,
-              fontSize:12,fontFamily:"inherit",outline:"none" }}>
-            {dailyActivityTypes.map(t=><option key={t} value={t}>{t==="All"?"All Activity Types":t}</option>)}
-          </select>
-          {(dailySearch||dailyStateFilter!=="All"||dailyActivityTypeFilter!=="All")&&(
-            <button onClick={()=>{setDailySearch("");setDailyStateFilter("All");setDailyActivityTypeFilter("All");}}
+          {/* [BTL-2026-10-26] multi-select filters + custom date range */}
+          <MultiSelectDropdown label="States" options={dailyStateOptions} value={dailyStateSel}
+            onChange={(v)=>{ setDailyStateSel(v); setDailyDealerSel(prev=>prev.filter(d=>!v.length||liveDailySummary.some(r=>r.dealer===d&&v.includes(r.state)))); }} width={170}/>
+          <MultiSelectDropdown label="Dealers" options={dailyDealerOptions} value={dailyDealerSel} onChange={setDailyDealerSel} width={200}/>
+          <MultiSelectDropdown label="Activity Types" options={dailyActivityTypes.filter(t=>t!=="All")} value={dailyActTypeSel} onChange={setDailyActTypeSel} width={190}/>
+          <div style={{ display:"flex",alignItems:"center",gap:6,height:36,padding:"0 8px",border:`1.5px solid ${dailyRangeActive?"#2563eb":"#e2e8f0"}`,
+            borderRadius:8,background:dailyRangeActive?"#eff6ff":"#fff" }}>
+            <span style={{ fontSize:11,color:"#64748b",fontWeight:700 }}>From</span>
+            <input type="date" value={dailyFrom} max={dailyTo||undefined} onChange={e=>setDailyFrom(e.target.value)}
+              style={{ border:"none",background:"transparent",fontSize:12,fontFamily:"inherit",outline:"none" }}/>
+            <span style={{ fontSize:11,color:"#64748b",fontWeight:700 }}>To</span>
+            <input type="date" value={dailyTo} min={dailyFrom||undefined} onChange={e=>setDailyTo(e.target.value)}
+              style={{ border:"none",background:"transparent",fontSize:12,fontFamily:"inherit",outline:"none" }}/>
+          </div>
+          {(()=>{ const t=new Date(); const iso=(d:Date)=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+            const y=new Date(t); y.setDate(t.getDate()-1);
+            const chip=(lbl:string,f:string,to:string)=>(
+              <button key={lbl} type="button" onClick={()=>{setDailyFrom(f);setDailyTo(to);}}
+                style={{ height:28,padding:"0 10px",borderRadius:14,border:"1px solid #e2e8f0",fontSize:11,fontWeight:600,cursor:"pointer",
+                  background:dailyFrom===f&&dailyTo===to?"#0a2540":"#fff",color:dailyFrom===f&&dailyTo===to?"#fff":"#374151" }}>{lbl}</button>);
+            return (<>{chip("Today",iso(t),iso(t))}{chip("Yesterday",iso(y),iso(y))}{chip("MTD",iso(new Date(t.getFullYear(),t.getMonth(),1)),iso(t))}</>);
+          })()}
+          {(dailySearch||dailyStateSel.length>0||dailyDealerSel.length>0||dailyActTypeSel.length>0||dailyRangeActive)&&(
+            <button onClick={()=>{setDailySearch("");setDailyStateSel([]);setDailyDealerSel([]);setDailyActTypeSel([]);setDailyFrom("");setDailyTo("");}}
               style={{ height:36,padding:"0 14px",background:"none",border:"1.5px solid #e2e8f0",
                 borderRadius:8,fontSize:12,cursor:"pointer",color:"#64748b" }}>Clear ✕</button>
           )}
           <span style={{ fontSize:12,color:"#64748b" }}>
             {filteredDailySummary.length} of {liveDailySummary.length} entries
           </span>
-          <div style={{ marginLeft:"auto" }}>
+          <div style={{ marginLeft:"auto",display:"flex",alignItems:"center",gap:8 }}>
+            {/* [BTL-2026-10-27] ONE Download menu: PPT · Excel · PDF in the Project-Towns report format, CSV = this table */}
+            {pptBusy && <span className="an-busy-chip">⏳ {pptBusy}</span>}
             <DownloadReportButton
-              filename="Daily_Activity_Sheet_Summary"
+              filename="Daily_Activity_Report"
               title="Daily Activity Sheet Summary"
+              subtitle={dailyFrom || dailyTo ? `${dailyFrom || "…"} to ${dailyTo || "…"}` : undefined}
               columns={dailySummaryExportColumns}
-              rows={filteredDailySummary as any}
+              rows={dsTbl.sorted as any}
+              disabled={!!pptBusy}
+              custom={{
+                ppt:  () => exportDailyReport("ppt"),
+                xlsx: () => exportDailyReport("xlsx"),
+                pdf:  () => exportDailyReport("pdf"),
+              }}
             />
           </div>
         </div>
+        <div style={{ fontSize:11,color:"#64748b",margin:"-4px 0 10px" }}>
+          📅 Dates follow the <b>Year / Month</b> filter at the top
+          {dailyFrom || dailyTo ? <> — now <b>{dailyFrom ? dailyFrom.split("-").reverse().join(".") : "…"}</b> to <b>{dailyTo ? dailyTo.split("-").reverse().join(".") : "…"}</b></> : " — no date limit"}.
+          {" "}PPT / PDF / Excel download this same period. Change From–To above for a custom range.
+        </div>
         <Section title="Daily Activity Sheet Summary"
-          subtitle={`Live · ${filteredDailySummary.length} activities · ${approved.length} approved proposals`}>{liveDailySummary.length === 0 ? (
+          subtitle={`Live · ${filteredDailySummary.length} activities · ${approved.length} approved proposals · click a header to sort`}>{liveDailySummary.length === 0 ? (
             <div style={{ textAlign:"center",padding:"60px 24px",color:"#9ca3af" }}>
               <div style={{ fontSize:40,marginBottom:12 }}>📅</div>
               <div style={{ fontWeight:700,fontSize:15,color:"#0a2540",marginBottom:6 }}>No post-activity data yet</div>
@@ -1210,8 +1528,7 @@ export default function AnalyticsDashboard() {
                   {label:"Hot",           value:String(dsTotals.hot),         color:"#dc2626"},
                   {label:"TD Actual",     value:String(dsTotals.trActual),      color:"#7c3aed"},
                   {label:"Retail MTD",    value:String(dsTotals.retailMtd),        color:"#f59e0b"},
-                  // ── NEW: Retail Rate/Canopy = Σ Retail (daily) ÷ Σ Setup Count (Canopy)
-                  // e.g. Canopy total 33, Retail total 27 → 27/33 = 0.818 → 0.8
+                  // Retail Rate/Canopy = Σ Retail (daily) ÷ Σ Setup Count (Canopy)
                   {label:"Retail Rate/Canopy", value: dsTotals.setupCount>0
                     ? (Math.round((dsTotals.retailToday/dsTotals.setupCount)*10)/10).toFixed(1)
                     : "0.0", color:"#c2410c"},
@@ -1236,52 +1553,59 @@ export default function AnalyticsDashboard() {
                 const perCanopyBg    = (v:number) => v>=25?"#dcfce7":v>=15?"#fef9c3":v>0?"#fee2e2":"transparent";
                 const convBg = (v:number) => v>=10?"#dcfce7":v>=5?"#fef9c3":"#fee2e2";
                 const convColor = (v:number) => v>=10?"#166534":v>=5?"#854d0e":"#991b1b";
+                const sp = spOf(dsTbl);
+                const sub = (k: string, label: React.ReactNode, bg: string, color = "#e0f2fe") =>
+                  <SortTh k={k} label={label} align="center" style={{ background:bg,color,fontSize:11 }} {...sp}/>;
+                const top = (k: string, label: React.ReactNode, bg: string, align: "left"|"center" = "left") =>
+                  <SortTh k={k} label={label} rowSpan={2} align={align} style={{ background:bg,color:"#fff",verticalAlign:"middle" }} {...sp}/>;
 
                 return (
-                  <div className="an-table-wrap">
+                  <>
+                  <Pager page={dsTbl.page} pageSize={dsTbl.pageSize} total={dsTbl.total} onPage={dsTbl.setPage} onPageSize={dsTbl.setPageSize}/>
+                  <div className="an-table-wrap" id="an-daily-wrap">
                     <table className="an-table an-table-full" style={{ minWidth:2000, borderCollapse:"separate", borderSpacing:0 }}>
                       <thead>
                         {/* Row 1 — grouped section bands */}
                         <tr>
-                          <th rowSpan={2} style={{ background:"#0a2540",color:"#fff",padding:"8px 8px",textAlign:"center",verticalAlign:"middle" }}>Sr.No</th>
-                          <th rowSpan={2} style={{ background:"#0a2540",color:"#fff",padding:"8px 10px",textAlign:"left",verticalAlign:"middle" }}>Dealer</th>
-                          <th rowSpan={2} style={{ background:"#0a2540",color:"#fff",padding:"8px 10px",textAlign:"left",verticalAlign:"middle" }}>Activity Type</th>
-                          <th rowSpan={2} style={{ background:"#0a2540",color:"#fff",padding:"8px 10px",textAlign:"left",verticalAlign:"middle" }}>Location</th>
-                          <th rowSpan={2} style={{ background:"#0a2540",color:"#fff",padding:"8px 10px",textAlign:"left",verticalAlign:"middle" }}>State</th>
+                          {top("sr","Sr.No","#0a2540","center")}
+                          {top("dealer","Dealer","#0a2540")}
+                          {top("activityType","Activity Type","#0a2540")}
+                          {top("location","Location","#0a2540")}
+                          {top("state","State","#0a2540")}
                           <th colSpan={5} style={{ background:bandEnquiry,color:"#fff",padding:"6px 8px",textAlign:"center",borderBottom:"1px solid rgba(255,255,255,0.2)" }}>Enquiry</th>
                           <th colSpan={3} style={{ background:bandTestRide,color:"#fff",padding:"6px 8px",textAlign:"center",borderBottom:"1px solid rgba(255,255,255,0.2)" }}>Test Rides</th>
                           <th colSpan={2} style={{ background:bandBooking,color:"#fff",padding:"6px 8px",textAlign:"center",borderBottom:"1px solid rgba(255,255,255,0.2)" }}>Bookings</th>
                           <th colSpan={4} style={{ background:bandRetail,color:"#fff",padding:"6px 8px",textAlign:"center",borderBottom:"1px solid rgba(255,255,255,0.2)" }}>Retail</th>
-                          <th rowSpan={2} style={{ background:"#334155",color:"#fff",padding:"6px 8px",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Activity<br/>Day</th>
-                          <th rowSpan={2} style={{ background:"#334155",color:"#fff",padding:"6px 8px",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Closing<br/>Stock</th>
+                          {top("activityDay",<>Activity<br/>Day</>,"#334155","center")}
+                          {top("closingStock",<>Closing<br/>Stock</>,"#334155","center")}
                           <th colSpan={3} style={{ background:bandLms,color:"#fff",padding:"6px 8px",textAlign:"center",borderBottom:"1px solid rgba(255,255,255,0.2)" }}>LMS</th>
-                          <th rowSpan={2} style={{ background:bandConv,color:"#fff",padding:"6px 8px",textAlign:"center",verticalAlign:"middle" }}>Conv%</th>
-                          <th rowSpan={2} style={{ background:"#0a2540",color:"#fff",padding:"6px 8px",textAlign:"center",verticalAlign:"middle" }}>Photos</th>
+                          {top("convPct","Conv%",bandConv,"center")}
+                          {top("photos","Photos","#0a2540","center")}
                         </tr>
-                        {/* Row 2 — individual column labels within each band */}
+                        {/* Row 2 — individual column labels within each band (sortable) */}
                         <tr>
-                          <th style={{ background:bandEnquiry,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Setup<br/>Count</th>
-                          <th style={{ background:bandEnquiry,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Planned</th>
-                          <th style={{ background:bandEnquiry,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Actual</th>
-                          <th style={{ background:bandEnquiry,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Per<br/>Canopy</th>
-                          <th style={{ background:bandEnquiry,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Hot</th>
-                          <th style={{ background:bandTestRide,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Planned</th>
-                          <th style={{ background:bandTestRide,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Actual</th>
-                          <th style={{ background:bandTestRide,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Per<br/>Canopy</th>
-                          <th style={{ background:bandBooking,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Today</th>
-                          <th style={{ background:bandBooking,color:"#e0f2fe",padding:"5px 6px",fontSize:11,textAlign:"center" }}>In Hand</th>
-                          <th style={{ background:bandRetail,color:"#ffedd5",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Today</th>
-                          <th style={{ background:bandRetail,color:"#ffedd5",padding:"5px 6px",fontSize:11,textAlign:"center" }}>MTD Retail<br/>(Activity)</th>
-                          <th style={{ background:bandRetail,color:"#ffedd5",padding:"5px 6px",fontSize:11,textAlign:"center" }}>MTD</th>
-                          <th style={{ background:bandRetail,color:"#ffedd5",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Rate/<br/>Canopy</th>
-                          <th style={{ background:bandLms,color:"#ffe4e6",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Leads</th>
-                          <th style={{ background:bandLms,color:"#ffe4e6",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Punched</th>
-                          <th style={{ background:bandLms,color:"#ffe4e6",padding:"5px 6px",fontSize:11,textAlign:"center" }}>Gap</th>
+                          {sub("setupCount",<>Setup<br/>Count</>,bandEnquiry)}
+                          {sub("enquiryPlanned","Planned",bandEnquiry)}
+                          {sub("enquiryActual","Actual",bandEnquiry)}
+                          {sub("perCanopy",<>Per<br/>Canopy</>,bandEnquiry)}
+                          {sub("hot","Hot",bandEnquiry)}
+                          {sub("trPlanned","Planned",bandTestRide)}
+                          {sub("trActual","Actual",bandTestRide)}
+                          {sub("trPerCanopy",<>Per<br/>Canopy</>,bandTestRide)}
+                          {sub("bookToday","Today",bandBooking)}
+                          {sub("bookInHand","In Hand",bandBooking)}
+                          {sub("retailToday","Today",bandRetail,"#ffedd5")}
+                          {sub("retailMtdAct",<>MTD Retail<br/>(Activity)</>,bandRetail,"#ffedd5")}
+                          {sub("retailMtd","MTD",bandRetail,"#ffedd5")}
+                          {sub("retailRatePerCanopy",<>Rate/<br/>Canopy</>,bandRetail,"#ffedd5")}
+                          {sub("leads","Leads",bandLms,"#ffe4e6")}
+                          {sub("punched","Punched",bandLms,"#ffe4e6")}
+                          {sub("gap","Gap",bandLms,"#ffe4e6")}
                         </tr>
                       </thead>
                       <tbody>
-                        {filteredDailySummary.map((row,i)=>(
-                          <tr key={i} className="an-tr-click"
+                        {dsTbl.pageRows.map((row,i)=>(
+                          <tr key={row.activityId} className="an-tr-click"
                             onClick={()=>{ setSelectedDealerDaily(row); setReportSubTab("dealer-daily"); }}
                             style={{ background:i%2===0?"#fff":"#f8fafc" }}
                             title={`View ${row.dealer} daily sheet`}>
@@ -1356,6 +1680,8 @@ export default function AnalyticsDashboard() {
                       </tfoot>
                     </table>
                   </div>
+                  {dsTbl.total > dsTbl.pageSize && <Pager page={dsTbl.page} pageSize={dsTbl.pageSize} total={dsTbl.total} onPage={dsTbl.setPage} onPageSize={dsTbl.setPageSize} scrollTo="#an-daily-wrap"/>}
+                  </>
                 );
               })()}
             </>
@@ -1366,18 +1692,7 @@ export default function AnalyticsDashboard() {
       // ── dealer detail view, shown when reportSubTab === "dealer-daily" ──
       selectedDealerDaily && (
         <>
-          {anMediaViewer && (
-            <div style={{ position:"fixed",inset:0,background:"rgba(0,0,0,0.92)",zIndex:10000,
-              display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setAnMediaViewer(null)}>
-              <div style={{ maxWidth:"92vw",maxHeight:"92vh" }} onClick={(e)=>e.stopPropagation()}>
-                {isImageType(anMediaViewer.type)
-                  ? <img src={anMediaViewer.url} alt={anMediaViewer.name} style={{ maxWidth:"88vw",maxHeight:"82vh",borderRadius:8 }}/>
-                  : isVideoType(anMediaViewer.type)
-                    ? <video src={anMediaViewer.url} controls autoPlay style={{ maxWidth:"88vw",maxHeight:"82vh",borderRadius:8 }}/>
-                    : <a href={anMediaViewer.url} target="_blank" rel="noopener noreferrer" style={{ color:"#fff" }}>Open {anMediaViewer.name} ↗</a>}
-              </div>
-            </div>
-          )}
+          {anGallery && <MediaGallery items={anGallery.items} index={anGallery.index} title={anGallery.title} onClose={() => setAnGallery(null)}/>}
 
           <div style={{ marginBottom:14, display:"flex", justifyContent:"space-between", alignItems:"center", gap:12, flexWrap:"wrap" }}>
              <button
@@ -1418,9 +1733,21 @@ export default function AnalyticsDashboard() {
 
           {/* ── Everything below (banner, KPI cards, table) is computed from
               ONE shared `totals` object so the KPI cards, the Total row, and
-              the Avg row can never drift apart from each other again. ── */}
+              the Avg row always agree. Totals cover ALL days, not just the page. ── */}
           {(() => {
             const entries = selectedDealerDaily.dailyEntries;
+            // [BTL-2026-10-27b] photos grouped by LOCAL (IST) date → day counts + "other dates" = Total
+            const sheetPhotos = selectedDealerDaily.media
+              .filter(m => isImageType(m.fileType) || isVideoType(m.fileType))
+              .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
+            const sheetFiles = selectedDealerDaily.media.filter(m => !isImageType(m.fileType) && !isVideoType(m.fileType));
+            const entryDates = new Set(entries.map(e => (e.date || "").slice(0, 10)));
+            const photosOn = (d: string) => sheetPhotos.filter(m => toLocalIso(m.capturedAt) === d);
+            const filesOn  = (d: string) => sheetFiles.filter(m => toLocalIso(m.capturedAt) === d);
+            const otherDayPhotos = sheetPhotos.filter(m => !entryDates.has(toLocalIso(m.capturedAt)));
+            const sheetName = `${selectedDealerDaily.dealer}, ${selectedDealerDaily.location}`;
+            const openGallery = (items: ProofMedia[], start: ProofMedia | number, title: string) =>
+              setAnGallery({ items, index: typeof start === "number" ? start : Math.max(0, items.indexOf(start)), title });
             const dayCount = entries.length || 1;
             const sum = (fn: (e: DailyEntry) => number) => entries.reduce((s,e)=>s+(fn(e)||0),0);
             const lastNonZero = (fn: (e: DailyEntry) => number) => {
@@ -1465,9 +1792,11 @@ export default function AnalyticsDashboard() {
               retailMtd:  Math.round((totals.retailMtd / dayCount) * 10) / 10,
             };
 
-            const th = (label:React.ReactNode, extra:React.CSSProperties = {}) => (
-              <th style={{ padding:"6px 8px", fontSize:11, fontWeight:700, textAlign:"center",
-                border:"1px solid #cbd5e1", background:"#bfdbfe", color:"#0a2540", ...extra }}>{label}</th>
+            const ddSp = spOf(ddTbl);
+            // sortable sub-header (light blue) / sortable rowSpan header
+            const th = (k: string, label:React.ReactNode, extra:React.CSSProperties = {}) => (
+              <SortTh k={k} label={label} align="center"
+                style={{ fontSize:11, fontWeight:700, border:"1px solid #cbd5e1", background:"#bfdbfe", color:"#0a2540", ...extra }} {...ddSp}/>
             );
             const td = (val: React.ReactNode, extra:React.CSSProperties = {}) => (
               <td style={{ padding:"5px 8px", fontSize:12, textAlign:"center",
@@ -1487,7 +1816,7 @@ export default function AnalyticsDashboard() {
                   </span>
                 </div>
 
-                {/* ── KPI summary cards — same fields as ApproverDashboard's post-activity totals ── */}
+                {/* ── KPI summary cards ── */}
                 <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(140px,1fr))", gap:10, marginBottom:16 }}>
                   {[
                     { label:"Canopy", value: totals.canopy },
@@ -1506,6 +1835,7 @@ export default function AnalyticsDashboard() {
                           ? (Math.round((totals.retail / totals.canopy) * 10) / 10).toFixed(1)
                           : "0.0" },
                     { label:"Activity Days", value: entries.length },
+                    { label:"Photos", value: sheetPhotos.length },
                   ].map((f) => (
                     <div key={f.label} style={{ background:"#fff", border:"1px solid #e2e8f0", borderRadius:8, padding:"10px 12px" }}>
                       <div style={{ fontSize:10, color:"#6b7280", fontWeight:700, textTransform:"uppercase", letterSpacing:"0.05em" }}>{f.label}</div>
@@ -1520,7 +1850,9 @@ export default function AnalyticsDashboard() {
                     <div style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>No daily entries yet for this activity</div>
                   </div>
                 ) : (
-              <div className="an-table-wrap">
+              <>
+              <Pager page={ddTbl.page} pageSize={ddTbl.pageSize} total={ddTbl.total} onPage={ddTbl.setPage} onPageSize={ddTbl.setPageSize}/>
+              <div className="an-table-wrap" id="an-dealer-daily-wrap">
                 <table style={{ width:"100%", borderCollapse:"collapse", minWidth:1700, background:"#fff" }}>
                   <thead>
                     {/* Row 0 — dealer / BG member strip */}
@@ -1537,10 +1869,10 @@ export default function AnalyticsDashboard() {
                     </tr>
                     {/* Row 1 — grouped bands */}
                     <tr>
-                      <th rowSpan={2} style={{ background:"#93c5fd", padding:"6px 8px", fontSize:11,
-                        fontWeight:700, textAlign:"center", border:"1px solid #cbd5e1" }}>Date</th>
-                      <th rowSpan={2} style={{ background:"#e2e8f0", padding:"6px 8px", fontSize:11,
-                        fontWeight:700, textAlign:"center", border:"1px solid #cbd5e1" }}>Opening<br/>Stock</th>
+                      <SortTh k="date" label="Date" rowSpan={2} align="center"
+                        style={{ background:"#93c5fd", fontSize:11, fontWeight:700, border:"1px solid #cbd5e1", color:"#0a2540" }} {...ddSp}/>
+                      <SortTh k="openingStock" label={<>Opening<br/>Stock</>} rowSpan={2} align="center"
+                        style={{ background:"#e2e8f0", fontSize:11, fontWeight:700, border:"1px solid #cbd5e1", color:"#0a2540" }} {...ddSp}/>
                       <th colSpan={8} style={{ background:"#93c5fd", padding:"5px 8px", fontSize:12,
                         fontWeight:700, textAlign:"center", border:"1px solid #cbd5e1" }}>Enquiry</th>
                       <th colSpan={2} style={{ background:"#fbbf24", padding:"5px 8px", fontSize:12,
@@ -1553,23 +1885,22 @@ export default function AnalyticsDashboard() {
                         fontWeight:700, textAlign:"center", border:"1px solid #cbd5e1" }}>Media</th>
                     </tr>
                     <tr>
-                      {th("Canopy")}{th("Planned")}{th("Actual")}{th("Walk in")}{th("In LMS")}{th("Gap")}{th("Hot")}{th("Revised Hot")}
-                      {th("Planned")}{th("Actual")}
-                      {th("Today")}{th("In hand")}
-                      {th("Retail")}{th("MTD Retail")}
+                      {th("setupCount","Canopy")}{th("enquiryPlanned","Planned")}{th("enquiryActual","Actual")}{th("walkIn","Walk in")}
+                      {th("inLms","In LMS")}{th("enquiryGap","Gap")}{th("enquiryHot","Hot")}{th("revisedHot","Revised Hot")}
+                      {th("testDrivePlanned","Planned")}{th("testDriveActual","Actual")}
+                      {th("bookingActual","Today")}{th("bookingInHand","In hand")}
+                      {th("retailMtdActivity","Retail")}{th("retailMtd","MTD Retail")}
                     </tr>
                   </thead>
                   <tbody>
-                    {entries.map((entry, i) => {
-                      const photosOnDay = selectedDealerDaily.media.filter(m =>
-                        m.capturedAt.startsWith(entry.date) && (isImageType(m.fileType) || isVideoType(m.fileType)));
-                      const invoicesOnDay = selectedDealerDaily.media.filter(m =>
-                        m.capturedAt.startsWith(entry.date) && !isImageType(m.fileType) && !isVideoType(m.fileType));
+                    {ddTbl.pageRows.map((entry, i) => {
+                      const photosOnDay   = photosOn((entry.date || "").slice(0, 10));   // [BTL-2026-10-27b]
+                      const invoicesOnDay = filesOn((entry.date || "").slice(0, 10));
                       const hasData = entry.enquiryActual>0||entry.testDriveActual>0||entry.bookingActual>0||(entry.retailMtdActivity||0)>0||photosOnDay.length>0||invoicesOnDay.length>0;
                       const gapColor = (entry.enquiryGap||0) < 0 ? "#dc2626" : (entry.enquiryGap||0) > 0 ? "#16a34a" : "#64748b";
                       return (
                         <tr key={entry.date} style={{ background:i%2===0?"#fff":"#f8fafc", opacity:hasData?1:0.6 }}>
-                          {td(entry.date, { textAlign:"left", fontWeight:600, color:"#374151" })}
+                          {td(entry.date, { textAlign:"left", fontWeight:600, color:"#374151", whiteSpace:"nowrap" })}
                           {td(entry.openingStock || "", { color:"#374151" })}
                           {td(entry.setupCount || "", { fontWeight:700, background:"#fefce8" })}
                           {td(entry.enquiryPlanned || 0)}
@@ -1586,28 +1917,27 @@ export default function AnalyticsDashboard() {
                           {td(entry.retailMtdActivity || "", { color:"#c2410c", fontWeight:700 })}
                           {td(entry.retailMtd || "", { color:"#92400e", fontWeight:700 })}
                           {td(
-                            <div style={{ display:"flex",gap:3,flexWrap:"wrap",justifyContent:"center",alignItems:"center" }}>
-                              {photosOnDay.slice(0,3).map(m => {
-                                const url = resolveMediaUrl(m.fileUrl);
-                                return (
-                                  <div key={m.id} style={{ width:24,height:24,borderRadius:3,overflow:"hidden",cursor:"pointer",border:"1px solid #bbf7d0" }}
-                                    onClick={() => setAnMediaViewer({ url, name: m.fileName, type: m.fileType })}>
-                                    {isImageType(m.fileType)
-                                      ? <img src={url} alt={m.fileName} style={{ width:"100%",height:"100%",objectFit:"cover" }}/>
-                                      : <span style={{ fontSize:13,lineHeight:"24px",display:"block",textAlign:"center" }}>{mediaIconFor(m.fileType)}</span>}
-                                  </div>
-                                );
-                              })}
-                              {photosOnDay.length > 3 && <span style={{ fontSize:9,color:"#16a34a",fontWeight:700 }}>+{photosOnDay.length-3}</span>}
-                              {invoicesOnDay.length > 0 && <span style={{ fontSize:10,color:"#64748b" }}>🧾{invoicesOnDay.length}</span>}
-                              {photosOnDay.length===0 && invoicesOnDay.length===0 && <span style={{ color:"#e2e8f0",fontSize:10 }}>—</span>}
+                            <div className="an-media-cell">
+                              {photosOnDay.slice(0, 3).map(m => (
+                                <MediaThumb key={m.id} m={m} size={30}
+                                  onClick={() => openGallery(photosOnDay, m, `${sheetName} · ${entry.date}`)}/>
+                              ))}
+                              {photosOnDay.length > 3 && (
+                                <button type="button" className="an-media-more" title={`View all ${photosOnDay.length} photos of ${entry.date}`}
+                                  onClick={() => openGallery(photosOnDay, 3, `${sheetName} · ${entry.date}`)}>+{photosOnDay.length - 3}</button>
+                              )}
+                              {invoicesOnDay.length > 0 && (
+                                <button type="button" className="an-media-more an-media-more--file" title={`${invoicesOnDay.length} invoice / file(s)`}
+                                  onClick={() => openGallery(invoicesOnDay, 0, `${sheetName} · ${entry.date} · invoices`)}>🧾{invoicesOnDay.length}</button>
+                              )}
+                              {photosOnDay.length === 0 && invoicesOnDay.length === 0 && <span style={{ color:"#cbd5e1",fontSize:10 }}>—</span>}
                             </div>
                           )}
                         </tr>
                       );
                     })}
 
-                    {/* ── Total row ── */}
+                    {/* ── Total row (all days) ── */}
                     <tr style={{ background:"#93c5fd", fontWeight:800 }}>
                       {td("Total", { textAlign:"left", background:"#93c5fd" })}
                       {td(totals.openingStock, { background:"#93c5fd" })}
@@ -1625,10 +1955,13 @@ export default function AnalyticsDashboard() {
                       {td(totals.bookInHand, { background:"#93c5fd" })}
                       {td(totals.retail, { background:"#93c5fd" })}
                       {td(totals.retailMtd, { background:"#93c5fd" })}
-                      {td("📸"+selectedDealerDaily.media.filter(m=>isImageType(m.fileType)||isVideoType(m.fileType)).length, { background:"#93c5fd", fontSize:10 })}
+                      {td(sheetPhotos.length > 0
+                        ? <button type="button" className="an-media-total" title="View all photos of this sheet"
+                            onClick={() => openGallery(sheetPhotos, 0, `${sheetName} · all photos`)}>📸 {sheetPhotos.length} · View all</button>
+                        : "📸 0", { background:"#93c5fd", fontSize:10 })}
                     </tr>
 
-                    {/* ── Average row ── */}
+                    {/* ── Average row (all days) ── */}
                     <tr style={{ fontWeight:700 }}>
                       {td("Average", { textAlign:"left" })}
                       {td("—", { fontSize:10, color:"#94a3b8" })}
@@ -1646,11 +1979,17 @@ export default function AnalyticsDashboard() {
                       {td(avgRow.bookInHand, { background:"#fef9c3" })}
                       {td(avgRow.retail, { background:"#fef9c3" })}
                       {td(avgRow.retailMtd, { background:"#fef9c3" })}
-                      {td("—", { fontSize:10, color:"#94a3b8" })}
+                      {td(otherDayPhotos.length > 0
+                        ? <button type="button" className="an-media-more an-media-more--other"
+                            title="Photos whose capture date has no row in this sheet"
+                            onClick={() => openGallery(otherDayPhotos, 0, `${sheetName} · other dates`)}>📅 {otherDayPhotos.length} on other dates</button>
+                        : "—", { fontSize:10, color:"#94a3b8" })}
                     </tr>
                   </tbody>
                 </table>
               </div>
+              {ddTbl.total > ddTbl.pageSize && <Pager page={ddTbl.page} pageSize={ddTbl.pageSize} total={ddTbl.total} onPage={ddTbl.setPage} onPageSize={ddTbl.setPageSize} scrollTo="#an-dealer-daily-wrap"/>}
+              </>
                 )}
               </>
             );
@@ -1666,7 +2005,7 @@ export default function AnalyticsDashboard() {
       ════════════════════════════════════════════════════════════════════════ */}
       {activeTab === "lead-report" && (
         <Section title="Lead Report — State-wise"
-          subtitle="Planned vs Actual leads by source"
+          subtitle="Planned vs Actual leads by source · click a header to sort"
           action={
             <div style={{ display:"flex", alignItems:"center", gap:10 }}>
               {lmsLeadReportLoading && <span style={{ fontSize:11, color:"#64748b" }}>⏳ Syncing LMS data…</span>}
@@ -1680,126 +2019,53 @@ export default function AnalyticsDashboard() {
                 filename="Lead_Report_Statewise"
                 title="Lead Report — State-wise"
                 columns={leadReportExportColumns}
-                rows={leadReportExportRows}
+                rows={leadTbl.sorted}
               />
             </div>
           }>
-          <div className="an-table-wrap">
+          <Pager page={leadTbl.page} pageSize={leadTbl.pageSize} total={leadTbl.total} onPage={leadTbl.setPage} onPageSize={leadTbl.setPageSize}/>
+          <div className="an-table-wrap" id="an-lead-wrap">
             <table className="an-table an-table-full">
               <thead>
-                <tr style={{ background:"#0a2540" }}>
-                  <th rowSpan={2} style={{ padding:"8px 10px",color:"#e2e8f0",textAlign:"left",verticalAlign:"middle" }}>State</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#fde68a",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Leads Month<br/>Target</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#fde68a",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Leads MTD<br/>Target</th>
-                  <th colSpan={3} style={{ padding:"6px 8px",color:"#93c5fd",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>Walk-in</th>
-                  <th colSpan={3} style={{ padding:"6px 8px",color:"#6ee7b7",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>BTL</th>
-                  <th colSpan={3} style={{ padding:"6px 8px",color:"#c4b5fd",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>Referral</th>
-                  <th colSpan={3} style={{ padding:"6px 8px",color:"#f472b6",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>ATL</th>
-                  <th colSpan={3} style={{ padding:"6px 8px",color:"#fbbf24",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>Digital</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#e2e8f0",textAlign:"center",verticalAlign:"middle" }}>Total Leads<br/>Received</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#e2e8f0",textAlign:"center",verticalAlign:"middle" }}>Leads<br/>Variance</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#67e8f9",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Leads<br/>Ach%</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#67e8f9",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Leads<br/>Ach% MTD</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#fca5a5",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Retail<br/>Target</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#e2e8f0",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>MTD Retail<br/>Target</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#e2e8f0",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>MTD Retail<br/>Achieved</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#86efac",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>MTD Retail<br/>Ach%</th>
-                  <th rowSpan={2} style={{ padding:"8px 8px",color:"#86efac",textAlign:"center",verticalAlign:"middle",fontSize:11 }}>Retails/<br/>Enquiries%</th>
-                </tr>
-                <tr style={{ background:"#0f172a" }}>
-                  {["Tgt","MTD-T","MTD-A","Tgt","MTD-T","MTD-A","Tgt","MTD-T","MTD-A","Tgt","MTD-T","MTD-A","Tgt","MTD-T","MTD-A"].map((h,i)=>(
-                    <th key={i} style={{ padding:"5px 6px",fontSize:9,textAlign:"center",color:"#94a3b8" }}>{h}</th>
-                  ))}
-                </tr>
+                {(() => {
+                  const sp = spOf(leadTbl);
+                  const big = (k: string, label: React.ReactNode, color: string, align: "left"|"center" = "center") =>
+                    <SortTh k={k} label={label} rowSpan={2} align={align} style={{ color, verticalAlign:"middle", fontSize:11 }} {...sp}/>;
+                  const small = (k: string, label: string) =>
+                    <SortTh key={k} k={k} label={label} align="center" style={{ fontSize:9, color:"#94a3b8" }} {...sp}/>;
+                  return (<>
+                    <tr style={{ background:"#0a2540" }}>
+                      {big("state","State","#e2e8f0","left")}
+                      {big("leadsMonthTarget",<>Leads Month<br/>Target</>,"#fde68a")}
+                      {big("leadsMtdTarget",<>Leads MTD<br/>Target</>,"#fde68a")}
+                      <th colSpan={3} style={{ padding:"6px 8px",color:"#93c5fd",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>Walk-in</th>
+                      <th colSpan={3} style={{ padding:"6px 8px",color:"#6ee7b7",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>BTL</th>
+                      <th colSpan={3} style={{ padding:"6px 8px",color:"#c4b5fd",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>Referral</th>
+                      <th colSpan={3} style={{ padding:"6px 8px",color:"#f472b6",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>ATL</th>
+                      <th colSpan={3} style={{ padding:"6px 8px",color:"#fbbf24",textAlign:"center",borderBottom:"1px solid #1e3a5f" }}>Digital</th>
+                      {big("totalReceived",<>Total Leads<br/>Received</>,"#e2e8f0")}
+                      {big("variance",<>Leads<br/>Variance</>,"#e2e8f0")}
+                      {big("achPct",<>Leads<br/>Ach%</>,"#67e8f9")}
+                      {big("achPctMtd",<>Leads<br/>Ach% MTD</>,"#67e8f9")}
+                      {big("retailTarget",<>Retail<br/>Target</>,"#fca5a5")}
+                      {big("mtdRetailTarget",<>MTD Retail<br/>Target</>,"#e2e8f0")}
+                      {big("mtdRetailAchieved",<>MTD Retail<br/>Achieved</>,"#e2e8f0")}
+                      {big("mtdRetailAchPct",<>MTD Retail<br/>Ach%</>,"#86efac")}
+                      {big("retailEnqPct",<>Retails/<br/>Enquiries%</>,"#86efac")}
+                    </tr>
+                    <tr style={{ background:"#0f172a" }}>
+                      {small("walkinTarget","Tgt")}{small("walkinMtdT","MTD-T")}{small("walkinMtdA","MTD-A")}
+                      {small("btlTarget","Tgt")}{small("btlMtdT","MTD-T")}{small("btlMtdA","MTD-A")}
+                      {small("referralTarget","Tgt")}{small("referralMtdT","MTD-T")}{small("referralMtdA","MTD-A")}
+                      {small("atlTarget","Tgt")}{small("atlMtdT","MTD-T")}{small("atlMtdA","MTD-A")}
+                      {small("digitalTarget","Tgt")}{small("digitalMtdT","MTD-T")}{small("digitalMtdA","MTD-A")}
+                    </tr>
+                  </>);
+                })()}
               </thead>
               <tbody>
                 {(()=>{
-                  const now = new Date();
-                  const daysElapsed = now.getDate();
-                  const daysInMonth = new Date(now.getFullYear(), now.getMonth()+1, 0).getDate();
-                  const monthFrac = daysElapsed / daysInMonth;
-
-                  // ── State-wise actual retail achieved from approved proposals' daily data ──
-                  const stateRetailAchieved: Record<string, number> = {};
-                  for (const p of approved) {
-                    const st = p.state || "Unknown";
-                    for (const a of p.activities) {
-                      const raw = (a as any).dailyData;
-                      if (!raw) continue;
-                      try {
-                        const entries: DailyEntry[] = JSON.parse(raw);
-                        const sum = entries.reduce((s,e)=>s+(e.retailActual||0),0);
-                        stateRetailAchieved[st] = (stateRetailAchieved[st]||0) + sum;
-                      } catch {}
-                    }
-                  }
-
-                  const leadRows: LeadReportRow[] = stateRows.map(sr => {
-                    // ── LIVE data from LMS, bucketed server-side by Source/SubSource
-                    // via LeadChannelMappings (Walkin/BTL/Referral/ATL/Digital).
-                    // Falls back to the old BTL-only-from-proposals estimate if the
-                    // LMS API hasn't loaded yet or errored out, so the tab never goes blank. ──
-                    const lmsRow = lmsLeadReport?.find(r => r.state === sr.state);
-
-                    const walkinTarget   = lmsRow?.walkinTarget   ?? 0;
-                    const walkinMtdT     = lmsRow?.walkinMtdTarget ?? 0;
-                    const walkinMtdA     = lmsRow?.walkinMtdAch   ?? 0;
-
-                    const btlTarget = lmsRow?.btlTarget ?? sr.lead;
-                    const btlMtdT   = lmsRow?.btlMtdTarget ?? Math.round(sr.lead * monthFrac);
-                    const btlMtdA   = lmsRow?.btlMtdAch ?? (
-                      dailyAgg.reduce((s,d)=>s+d.leadsPunched,0) > 0
-                        ? Math.round(dailyAgg.reduce((s,d)=>s+d.leadsPunched,0) * (sr.lead / Math.max(totalLead,1)))
-                        : 0
-                    );
-
-                    const referralTarget = lmsRow?.referralTarget   ?? 0;
-                    const referralMtdT   = lmsRow?.referralMtdTarget ?? 0;
-                    const referralMtdA   = lmsRow?.referralMtdAch   ?? 0;
-
-                    const atlTarget = lmsRow?.atlTarget   ?? 0;
-                    const atlMtdT   = lmsRow?.atlMtdTarget ?? 0;
-                    const atlMtdA   = lmsRow?.atlMtdAch   ?? 0;
-
-                    const digitalTarget = lmsRow?.digitalTarget   ?? 0;
-                    const digitalMtdT   = lmsRow?.digitalMtdTarget ?? 0;
-                    const digitalMtdA   = lmsRow?.digitalMtdAch   ?? 0;
-
-                    // 1. Leads Month Target = sum of all 5 channel Targets
-                    const leadsMonthTarget = walkinTarget+btlTarget+referralTarget+atlTarget+digitalTarget;
-                    // Leads MTD Target = sum of all 5 channel MTD Targets
-                    const leadsMtdTarget = walkinMtdT+btlMtdT+referralMtdT+atlMtdT+digitalMtdT;
-                    // 2. Total Leads Received = sum of all 5 channel MTD Achieved
-                    const totalReceived = walkinMtdA+btlMtdA+referralMtdA+atlMtdA+digitalMtdA;
-                    // 3. Variance = Received - Month Target (negative = shortfall, positive = over-target)
-                    const variance = totalReceived - leadsMonthTarget;
-                    // 4/5. Achievement %
-                    const achPct    = leadsMonthTarget>0 ? Math.round((totalReceived/leadsMonthTarget)*100) : 0;
-                    const achPctMtd = leadsMtdTarget>0   ? Math.round((totalReceived/leadsMtdTarget)*100)   : 0;
-
-                    // 6. Retail Target — manual open field
-                    const retailTarget = parseFloat(manualRetailTargets[sr.state] ?? "0") || 0;
-                    // 7. MTD Retail Target — pro-rated to elapsed days in month
-                    const mtdRetailTarget = Math.round(retailTarget * monthFrac);
-                    // 8. MTD Retail Achieved — actual achieved-to-date from BTL data
-                    const mtdRetailAchieved = stateRetailAchieved[sr.state] || 0;
-                    // 9. MTD Retail Achievement %
-                    const mtdRetailAchPct = mtdRetailTarget>0 ? Math.round((mtdRetailAchieved/mtdRetailTarget)*100) : 0;
-                    // 10. Retails/Enquiries %
-                    const retailEnqPct = totalReceived>0 ? Math.round((mtdRetailAchieved/totalReceived)*100) : 0;
-
-                    return {
-                      state: sr.state,
-                      walkinTarget, walkinMtdT, walkinMtdA,
-                      btlTarget, btlMtdT, btlMtdA,
-                      referralTarget, referralMtdT, referralMtdA,
-                      atlTarget, atlMtdT, atlMtdA,
-                      digitalTarget, digitalMtdT, digitalMtdA,
-                      leadsMonthTarget, leadsMtdTarget, totalReceived, variance, achPct, achPctMtd,
-                      retailTarget, mtdRetailTarget, mtdRetailAchieved, mtdRetailAchPct, retailEnqPct,
-                    };
-                  });
-
+                  const leadRows = leadTableRows;   // all states — totals / averages
                   const totals = {
                     leadsMonthTarget: leadRows.reduce((s,r)=>s+r.leadsMonthTarget,0),
                     leadsMtdTarget:   leadRows.reduce((s,r)=>s+r.leadsMtdTarget,0),
@@ -1835,7 +2101,7 @@ export default function AnalyticsDashboard() {
                   const avgRetailAchPct = Math.round(leadRows.reduce((s,r)=>s+r.mtdRetailAchPct,0)/rowCount);
                   const avgRetailEnqPct = Math.round(leadRows.reduce((s,r)=>s+r.retailEnqPct,0)/rowCount);
 
-                  return (<>{leadRows.map((r, i: number)=>(
+                  return (<>{leadTbl.pageRows.map((r, i: number)=>(
                       <tr key={r.state} style={{ background:i%2===0?"#fff":"#f8fafc" }}>
                         <td className="an-td-bold">{r.state}</td>
                         <td className="an-td-center" style={{ fontWeight:700,color:"#92400e" }}>{r.leadsMonthTarget}</td>
@@ -1916,6 +2182,7 @@ export default function AnalyticsDashboard() {
               </tbody>
             </table>
           </div>
+          {leadTbl.total > leadTbl.pageSize && <Pager page={leadTbl.page} pageSize={leadTbl.pageSize} total={leadTbl.total} onPage={leadTbl.setPage} onPageSize={leadTbl.setPageSize} scrollTo="#an-lead-wrap"/>}
         </Section>
       )}
 
