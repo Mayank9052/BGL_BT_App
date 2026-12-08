@@ -338,6 +338,7 @@ interface DailySummaryRow {
   activityDay: number; closingStock: number;
   leads: number; punched: number; gap: number; convPct: number;
   proposalId: string; activityId: string; activityType: string;
+  postDone: boolean;   // [BTL-2026-12-08] same rule as Approver page: actual dates + non-zero daily figures
   dailyEntries: DailyEntry[]; media: ProofMedia[];
   allEntries: DailyEntry[]; allMedia: ProofMedia[];   // [BTL-2026-10-26] unfiltered — PPT needs MTD
 }
@@ -701,6 +702,12 @@ export default function AnalyticsDashboard() {
           convPct: totalLmsLeads > 0 ? Math.round((retailMtdActivityVal/totalLmsLeads)*100) : 0,
           photos: media.filter(m => isImageType(m.fileType) || isVideoType(m.fileType)).length,   // [BTL-2026-10-27b]
           proposalId: p.id, activityId: a.id, activityType: a.activityType,
+          // [BTL-2026-12-08] Post-activity submitted = actual start + end AND at least one non-zero
+          // daily figure (Opening/Closing Stock and MTD Retail don't count) — same as /approver.
+          postDone: !!a.actualStartDate && !!a.actualEndDate && allEntries.some((e) =>
+            Object.entries(e as any).some(([k, v]) =>
+              !["date", "openingstock", "closingstock", "retailmtd"].includes(k.toLowerCase()) &&
+              (typeof v === "number" || typeof v === "string") && Number(v) > 0)),
           dailyEntries: entries, media, allEntries, allMedia,
         } as DailySummaryRow & { photos: number });
         sr++;
@@ -1611,7 +1618,14 @@ export default function AnalyticsDashboard() {
                             title={`View ${row.dealer} daily sheet`}>
                             <td className="an-td-muted">{row.sr}</td>
                             <td className="an-td-bold">{row.dealer}</td>
-                            <td className="an-td-bold">{row.activityType}</td>
+                            <td className="an-td-bold">{row.activityType}
+                              {/* [BTL-2026-12-08] post-activity status */}
+                              <div style={{ marginTop:3 }}>
+                                <span style={{ fontSize:10,fontWeight:700,padding:"1px 7px",borderRadius:9,whiteSpace:"nowrap",
+                                  background:row.postDone?"#ccfbf1":"#ffedd5",color:row.postDone?"#0f766e":"#c2410c" }}>
+                                  {row.postDone?"✓ Post-activity submitted":"⏳ Post-activity pending"}</span>
+                              </div>
+                            </td>
                             <td style={{ fontSize:11,color:"#6b7280" }}>{row.location}</td>
                             <td style={{ fontSize:11 }}>{row.state}</td>
                             {/* Enquiry */}
@@ -1708,7 +1722,8 @@ export default function AnalyticsDashboard() {
               <DownloadReportButton
                 filename={`${selectedDealerDaily.dealer.replace(/[^a-z0-9]/gi,"_")}_Daily_Activity`}
                 title={`${selectedDealerDaily.dealer}, ${selectedDealerDaily.location} — Daily Activity`}
-                columns={dealerDailyExportColumns}
+                columns={dealerDailyExportColumns.map((c) => c.key === "setupCount"
+                  ? { ...c, header: selectedDealerDaily.activityType || c.header } : c)}
                 rows={selectedDealerDaily.dailyEntries.map((entry) => ({
                   date: entry.date,
                   openingStock: entry.openingStock || 0,
@@ -1819,7 +1834,7 @@ export default function AnalyticsDashboard() {
                 {/* ── KPI summary cards ── */}
                 <div style={{ display:"grid", gridTemplateColumns:"repeat(auto-fill,minmax(140px,1fr))", gap:10, marginBottom:16 }}>
                   {[
-                    { label:"Canopy", value: totals.canopy },
+                    { label:selectedDealerDaily.activityType||"Canopy", value: totals.canopy },
                     { label:"Opening Stock", value: totals.openingStock },
                     { label:"Enq Actual", value: totals.actual },
                     { label:"Walk In", value: totals.walkIn },
@@ -1885,7 +1900,7 @@ export default function AnalyticsDashboard() {
                         fontWeight:700, textAlign:"center", border:"1px solid #cbd5e1" }}>Media</th>
                     </tr>
                     <tr>
-                      {th("setupCount","Canopy")}{th("enquiryPlanned","Planned")}{th("enquiryActual","Actual")}{th("walkIn","Walk in")}
+                      {th("setupCount",selectedDealerDaily.activityType||"Canopy")}{th("enquiryPlanned","Planned")}{th("enquiryActual","Actual")}{th("walkIn","Walk in")}
                       {th("inLms","In LMS")}{th("enquiryGap","Gap")}{th("enquiryHot","Hot")}{th("revisedHot","Revised Hot")}
                       {th("testDrivePlanned","Planned")}{th("testDriveActual","Actual")}
                       {th("bookingActual","Today")}{th("bookingInHand","In hand")}
