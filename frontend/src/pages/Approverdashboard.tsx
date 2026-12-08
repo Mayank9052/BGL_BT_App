@@ -31,11 +31,31 @@ import CnEmailHistory from "../components/CnEmailHistory";
 // ─── Formatters ───────────────────────────────────────────────────────────────
 // [BTL-2026-10-28] no space after ₹ so the amount never splits onto two lines
 const inr     = (v: number) => "₹" + Math.round(v).toLocaleString("en-IN");
-// [BTL-2026-12-02] Post-activity "Submitted" = approved proposal where EVERY activity has
-// Actual Start + Actual End dates (same rule as the backend mail trigger).
+// [BTL-2026-12-08] Post-activity "Submitted" = approved proposal where EVERY activity has
+// Actual Start + Actual End dates AND at least one real (non-zero) daily figure.
+// Dates alone are not enough — rows of 0s were being counted as "Submitted".
+// Same rule as the backend mail trigger (ProposalsController.IsPostActivityDone).
+const NOT_ACTIVITY_DATA = new Set(["date", "openingstock", "closingstock", "retailmtd"]);
+const dailyCache = new Map<string, boolean>();
+const hasDailyFigures = (json: string | null | undefined): boolean => {
+  if (!json) return false;
+  const hit = dailyCache.get(json);
+  if (hit !== undefined) return hit;
+  let ok = false;
+  try {
+    const arr = JSON.parse(json);
+    if (Array.isArray(arr)) ok = arr.some((e) => e && typeof e === "object" &&
+      Object.entries(e).some(([k, v]) => !NOT_ACTIVITY_DATA.has(k.toLowerCase()) &&
+        (typeof v === "number" || typeof v === "string") && Number(v) > 0));
+  } catch { ok = false; }
+  if (dailyCache.size > 5000) dailyCache.clear();
+  dailyCache.set(json, ok);
+  return ok;
+};
+const isActivityPostDone = (a: ProposalResponse["activities"][number]) =>
+  !!a.actualStartDate && !!a.actualEndDate && hasDailyFigures((a as any).dailyData);
 const isPostDone = (p: ProposalResponse) =>
-  p.status === "Approved" && (p.activities?.length ?? 0) > 0 &&
-  p.activities.every((a) => !!a.actualStartDate && !!a.actualEndDate);
+  p.status === "Approved" && (p.activities?.length ?? 0) > 0 && p.activities.every(isActivityPostDone);
 const num     = (v: string | number) => { const n = parseFloat(String(v)); return Number.isFinite(n) ? n : 0; };
 const fmtDate = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -532,15 +552,18 @@ export default function ApproverDashboard() {
       if (done) d.done++; else d.pending++;
       for (const a of p.activities ?? []) {
         d.actsTotal++;
-        if (a.actualStartDate && a.actualEndDate) {
+        if (isActivityPostDone(a)) {
           d.actsDone++;
-          if (a.actualEndDate > d.lastActual) d.lastActual = a.actualEndDate;
+          if (a.actualEndDate! > d.lastActual) d.lastActual = a.actualEndDate!;
         }
       }
       dealers.set(key, d);
     }
+    // [BTL-2026-12-08] Submitted view → only states with submitted > 0; Pending view → only pending > 0
     const stateRows = Array.from(states.entries()).map(([state, v]) => ({ state, ...v }))
-      .sort((a, b) => b.pending - a.pending || a.state.localeCompare(b.state));
+      .filter((s) => postSel === "Submitted" ? s.done > 0 : postSel === "Pending" ? s.pending > 0 : true)
+      .sort((a, b) => postSel === "Submitted" ? b.done - a.done || a.state.localeCompare(b.state)
+                                              : b.pending - a.pending || a.state.localeCompare(b.state));
     const dealerRows = Array.from(dealers.values())
       .filter((d) => postSel === "Submitted" ? d.done > 0 : postSel === "Pending" ? d.pending > 0 : true)
       .sort((a, b) => postSel === "Submitted" ? b.done - a.done || a.dealer.localeCompare(b.dealer)
@@ -1430,7 +1453,7 @@ export default function ApproverDashboard() {
                     <strong>📋 Post-activity {postSel.toLowerCase()}</strong>
                     <span className="ap-post-sub">
                       {[monthSel.join(", "), yearSel.join(", "), stateSel.length ? stateSel.join(", ") : "All states"].filter(Boolean).join(" · ")}
-                      {" · "}{postBreakdown.approved} approved proposal{postBreakdown.approved!==1?"s":""} · Submitted = actual start + end date filled for every activity
+                      {" · "}{postBreakdown.approved} approved proposal{postBreakdown.approved!==1?"s":""} · Submitted = actual dates + daily figures entered for every activity
                     </span>
                   </div>
                   <div className="ap-post-switch">
@@ -1440,18 +1463,17 @@ export default function ApproverDashboard() {
                   </div>
                 </div>
                 <div className="ap-post-states">
-                  {postBreakdown.stateRows.length===0&&<span className="ap-post-empty">No approved proposals for these filters.</span>}
+                  {postBreakdown.stateRows.length===0&&<span className="ap-post-empty">
+                    {postSel==="Submitted"?"No post-activity submitted yet for these filters.":"No post-activity pending for these filters."}</span>}
                   {postBreakdown.stateRows.map((s)=>{
                     const on = stateSel.length===1&&stateSel[0]===s.state;
-                    const tot = s.done + s.pending;
+                    const isSub = postSel==="Submitted";
                     return (
-                      <button key={s.state} className={`ap-post-state${on?" on":""}`}
+                      <button key={s.state} className={`ap-post-state ap-post-state--${isSub?"ok":"pd"}${on?" on":""}`}
                         title={on?"Show all states":`Only ${s.state}`}
                         onClick={()=>setStateSel(on?[]:[s.state])}>
                         <span className="nm">{s.state}</span>
-                        <span className="ok">✓ {s.done}</span>
-                        <span className="pd">⏳ {s.pending}</span>
-                        <span className="bar"><i style={{ width:`${tot?Math.round(s.done/tot*100):0}%` }}/></span>
+                        {isSub ? <span className="ok">✓ {s.done}</span> : <span className="pd">⏳ {s.pending}</span>}
                       </button>
                     );
                   })}
@@ -1460,18 +1482,21 @@ export default function ApproverDashboard() {
                   <table className="ap-post-table">
                     <thead><tr>
                       <th>Dealer</th><th>State</th>
-                      <th className="c">Submitted</th><th className="c">Pending</th>
+                      {postSel==="Submitted"
+                        ? <th className="c">Post-activity submitted</th>
+                        : <th className="c">Post-activity pending</th>}
                       <th className="c">Activities done</th><th className="c">Last actual end</th>
                     </tr></thead>
                     <tbody>
                       {postBreakdown.dealerRows.length===0&&(
-                        <tr><td colSpan={6} className="ap-post-empty">No dealers in this view.</td></tr>)}
+                        <tr><td colSpan={5} className="ap-post-empty">No dealers in this view.</td></tr>)}
                       {postBreakdown.dealerRows.map((d)=>(
                         <tr key={`${d.state}|${d.dealer}`} onClick={()=>setSearch(d.dealer)} title="Show this dealer's proposals below">
                           <td className="dl">{d.dealer}</td>
                           <td>{d.state}</td>
-                          <td className="c"><span className="ap-post-pill ok">{d.done}</span></td>
-                          <td className="c"><span className={`ap-post-pill ${d.pending?"pd":"zero"}`}>{d.pending}</span></td>
+                          {postSel==="Submitted"
+                            ? <td className="c"><span className="ap-post-pill ok">{d.done}</span></td>
+                            : <td className="c"><span className="ap-post-pill pd">{d.pending}</span></td>}
                           <td className="c">{d.actsDone} / {d.actsTotal}</td>
                           <td className="c">{d.lastActual?`${d.lastActual.slice(8,10)}.${d.lastActual.slice(5,7)}.${d.lastActual.slice(0,4)}`:"—"}</td>
                         </tr>
@@ -2131,7 +2156,7 @@ export default function ApproverDashboard() {
                                             <tr style={{ background:"#1e293b" }}>
                                               <th style={{ padding:"8px 10px",textAlign:"left",color:"#e2e8f0",fontSize:10,fontWeight:700,width:95 }}>Date</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#e2e8f0",fontSize:10,fontWeight:700 }}>Opening<br/>Stock</th>
-                                              <th style={{ padding:"8px 8px",textAlign:"center",color:"#fde68a",fontSize:10,fontWeight:700 }}>Canopy</th>
+                                              <th style={{ padding:"8px 8px",textAlign:"center",color:"#fde68a",fontSize:10,fontWeight:700 }}>{a.activityType||"Canopy"}</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#93c5fd",fontSize:10,fontWeight:700 }}>Planned</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#6ee7b7",fontSize:10,fontWeight:700 }}>Actual</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#a7f3d0",fontSize:10,fontWeight:700 }}>Walk in</th>
@@ -2170,7 +2195,7 @@ export default function ApproverDashboard() {
                                                     <input type="number" min={0} max={20}
                                                       style={{ width:40,textAlign:"center",border:"1px solid #fde68a",borderRadius:4,padding:"2px",fontSize:11,outline:"none",background:"#fefce8",fontWeight:700 }}
                                                       value={setupCount||""} placeholder="0"
-                                                      title="Canopy — Enquiry Plan = 35 × count, TD Plan = 30 × count"
+                                                      title={`${a.activityType||"Canopy"} — Enquiry Plan = 35 × count, TD Plan = 30 × count`}
                                                       onChange={(ev)=>{
                                                         const sc=parseInt(ev.target.value)||0;
                                                         setDailyField(a.id,entry.date,"setupCount",sc);
@@ -2347,7 +2372,7 @@ export default function ApproverDashboard() {
                                             </tr>
 
                                             <tr style={{ background:"#fef9c3" }}>
-                                              <td style={{ padding:"6px 10px",fontWeight:700,color:"#92400e",fontSize:11 }}>Avg Per Canopy</td>
+                                              <td style={{ padding:"6px 10px",fontWeight:700,color:"#92400e",fontSize:11 }}>Avg Per {a.activityType||"Canopy"}</td>
                                               <td/><td/>
                                               {(()=>{
                                                 const totalCanopy = d.dailyEntries.reduce((s,e)=>s+(e.setupCount||0),0);

@@ -874,6 +874,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                           onChange={(date, key, v) => setDailyField(a.id, date, key, v)}
                           onDateUpload={(date, files) => handleDateWiseUpload(a.id, date, files)}
                           onViewMedia={setMediaViewer}
+                          activityName={a.activityType}
                         />
                       )}
 

@@ -143,10 +143,21 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
           <tbody>
             <PvaRow label="Leads"  a={r.approvedLeads.toLocaleString("en-IN")}  b={r.actualLeads.toLocaleString("en-IN")}  c={pct(r.leadsAchievementPct)} />
             <PvaRow label="Retail" a={r.approvedRetail.toLocaleString("en-IN")} b={r.actualRetail.toLocaleString("en-IN")} c={pct(r.retailAchievementPct)} />
-            <PvaRow label="Budget (BGauss)" a={inr(r.approvedBudget)} b={r.actualBudget == null ? "Pending invoice" : inr(r.actualBudget)}
-              c={r.actualBudget == null || r.approvedBudget <= 0 ? "—" : pct(Math.round(r.actualBudget * 1000 / r.approvedBudget) / 10)} />
-            <PvaRow label="CPL" a={inr(r.approvedCpl)} b={inr(r.actualCpl)} c="" />
-            <PvaRow label="CAC" a={inr(r.approvedCac)} b={inr(r.actualCac)} c="" />
+            {(() => {
+              // [BTL-2026-12-08] Actual amount = BGauss invoice amount; until it is uploaded, the
+              // approved BGauss amount. CPL = amount ÷ actual leads · CAC = amount ÷ actual retail.
+              const hasInv = r.actualBudget != null;
+              const amt    = hasInv ? r.actualBudget! : r.approvedBudget;
+              const cpl    = r.actualLeads  > 0 ? Math.round(amt / r.actualLeads)  : null;
+              const cac    = r.actualRetail > 0 ? Math.round(amt / r.actualRetail) : null;
+              return (<>
+                <PvaRow label="Budget (BGauss)" a={inr(r.approvedBudget)}
+                  b={hasInv ? inr(amt) : `${inr(amt)} (as approved · invoice pending)`}
+                  c={!hasInv || r.approvedBudget <= 0 ? "—" : pct(Math.round(amt * 1000 / r.approvedBudget) / 10)} />
+                <PvaRow label="CPL" a={inr(r.approvedCpl)} b={cpl == null ? "— (no leads yet)" : inr(cpl)} c="" />
+                <PvaRow label="CAC" a={inr(r.approvedCac)} b={cac == null ? "— (no retail yet)" : inr(cac)} c="" />
+              </>);
+            })()}
           </tbody>
         </table>
         <div style={{ fontSize: 10, color: "#94a3b8", marginTop: 3 }}>

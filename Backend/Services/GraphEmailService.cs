@@ -89,7 +89,10 @@ public class GraphEmailService : IEmailService
             .ToArray();
 
         return SendAsync(graphToken, to, cc.Length > 0 ? string.Join(",", cc) : null,
-            BuildSubject($"Re: Proposal {decision.Status}", p), BuildDecisionBody(p, decision));
+            string.Equals(decision.Status, "Approved", StringComparison.OrdinalIgnoreCase)
+                ? BuildSubjectWithActivities($"Re: Proposal {decision.Status}", p)   // [BTL-2026-12-08]
+                : BuildSubject($"Re: Proposal {decision.Status}", p),
+            BuildDecisionBody(p, decision));
     }
 
     // Step 3b: Send back for revision → Checker + CC RSM
@@ -195,7 +198,7 @@ public class GraphEmailService : IEmailService
 
         var actor   = IsEmail(actorEmail) ? actorEmail.Trim() : null;
         var cc      = actor is not null && !to.Contains(actor, StringComparer.OrdinalIgnoreCase) ? new[] { actor } : Array.Empty<string>();
-        var subject = BuildSubject("Post-Activity Submitted", p);
+        var subject = BuildSubjectWithActivities("Post-Activity Submitted", p);
         var body    = BuildPostActivitySubmittedBody(p, actor ?? actorEmail, actorName);
 
         // Microsoft-signed-in staff → from their own mailbox
@@ -584,6 +587,20 @@ public class GraphEmailService : IEmailService
 
     private static string BuildSubject(string tag, Proposal p) =>
         $"{p.TokenNumber} — {tag} — {p.DealerName.ToUpper()} — {p.Month} — {p.State}";
+
+    // [BTL-2026-12-08] Approved mail: ALL activity names right after the token, e.g.
+    // "BG-202610-4174 — Digital + Canopy — Re: Proposal Approved — RK'S GREEN AUTO — November — Maharashtra"
+    private static string BuildSubjectWithActivities(string tag, Proposal p)
+    {
+        var acts = p.Activities
+            .Select(a => (a.ActivityType ?? "").Trim())
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return acts.Count == 0
+            ? BuildSubject(tag, p)
+            : $"{p.TokenNumber} — {string.Join(" + ", acts)} — {tag} — {p.DealerName.ToUpper()} — {p.Month} — {p.State}";
+    }
 
     // [BTL-2026-11-02] Dealer mail subject: approved activity name(s) — Dealer — State — Month
     // e.g. "1C Hoarding — Seth Brothers-Ashoknagar — Madhya Pradesh — October"

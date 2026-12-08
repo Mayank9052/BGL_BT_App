@@ -1324,11 +1324,40 @@ public class ProposalsController : ControllerBase
         }
         return own ? null : StatusCode(403, new { message = "You can edit only proposals of your own dealer / team." });
     }
-    // [BTL-2026-12-02] Post-activity "Submitted" = approved proposal where EVERY activity has
-    // Actual Start AND Actual End dates. Same rule as the Approver page KPI cards.
+    // [BTL-2026-12-08] Post-activity "Submitted" = approved proposal where EVERY activity has
+    // Actual Start + Actual End dates AND at least one non-zero daily figure (rows of 0s don't count).
+    // Same rule as the Approver page KPI cards (isPostDone in Approverdashboard.tsx).
     private static bool IsPostActivityDone(Proposal p) =>
         p.Status == "Approved" && p.Activities.Count > 0 &&
-        p.Activities.All(a => a.ActualStartDate.HasValue && a.ActualEndDate.HasValue);
+        p.Activities.All(a => a.ActualStartDate.HasValue && a.ActualEndDate.HasValue && HasDailyFigures(a.DailyData));
+
+    private static readonly HashSet<string> NotActivityData =
+        new(StringComparer.OrdinalIgnoreCase) { "date", "openingStock", "closingStock", "retailMtd" };
+
+    private static bool HasDailyFigures(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return false;
+            foreach (var e in doc.RootElement.EnumerateArray())
+            {
+                if (e.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                foreach (var prop in e.EnumerateObject())
+                {
+                    if (NotActivityData.Contains(prop.Name)) continue;
+                    var v = prop.Value;
+                    if (v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetDouble(out var d) && d > 0) return true;
+                    if (v.ValueKind == System.Text.Json.JsonValueKind.String &&
+                        double.TryParse(v.GetString(), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var s) && s > 0) return true;
+                }
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        return false;
+    }
 
     private string CurrentUserEmail() =>
         User.FindFirstValue("preferred_username")

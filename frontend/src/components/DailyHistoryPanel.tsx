@@ -187,6 +187,8 @@ interface Props {
   onChange: (date: string, key: keyof DailyEntry, value: number) => void;
   onDateUpload: (date: string, files: FileList) => void;
   onViewMedia: (m: { url: string; name: string; type: string }) => void;
+  /** [BTL-2026-12-08] column 3 shows the activity name (Digital, Canopy, …) instead of a fixed "Canopy" */
+  activityName?: string;
 }
 
 const numIn = (extra: CSSProperties = {}): CSSProperties => ({
@@ -198,8 +200,9 @@ const th = (color: string, extra: CSSProperties = {}): CSSProperties => ({
 
 export default function DailyHistoryPanel({
   entries, actualStartDate, actualEndDate, proofMedia, invoiceMedia,
-  resolveUrl, onChange, onDateUpload, onViewMedia,
+  resolveUrl, onChange, onDateUpload, onViewMedia, activityName,
 }: Props) {
+  const actLabel = (activityName ?? "").trim() || "Canopy";
   const sum = (k: keyof DailyEntry) => entries.reduce((s, e) => s + (Number(e[k]) || 0), 0);
   const totalCanopy = sum("setupCount");
   const avg = (v: number) => (totalCanopy > 0 ? Math.round((v / totalCanopy) * 10) / 10 : 0);
@@ -228,7 +231,7 @@ export default function DailyHistoryPanel({
               <tr style={{ background: "#1e293b" }}>
                 <th style={th("#e2e8f0", { padding: "8px 10px", textAlign: "left", width: 95 })}>Date</th>
                 <th style={th("#e2e8f0")}>Opening<br />Stock</th>
-                <th style={th("#fde68a")}>Canopy</th>
+                <th style={th("#fde68a")}>{actLabel}</th>
                 <th style={th("#93c5fd")}>Planned</th>
                 <th style={th("#6ee7b7")}>Actual</th>
                 <th style={th("#a7f3d0")}>Walk in</th>
@@ -270,7 +273,7 @@ export default function DailyHistoryPanel({
                       <input type="number" min={0} max={20}
                         style={numIn({ width: 40, padding: "2px", border: "1px solid #fde68a", background: "#fefce8", fontWeight: 700 })}
                         value={sc || ""} placeholder="0"
-                        title="Canopy — Enquiry Plan = 35 × count, TD Plan = 30 × count"
+                        title={`${actLabel} — Enquiry Plan = 35 × count, TD Plan = 30 × count`}
                         onChange={set("setupCount")} />
                     </td>
 
@@ -410,7 +413,7 @@ export default function DailyHistoryPanel({
                 </td>
               </tr>
               <tr style={{ background: "#fef9c3" }}>
-                <td style={{ padding: "6px 10px", fontWeight: 700, color: "#92400e", fontSize: 11 }}>Avg Per Canopy</td>
+                <td style={{ padding: "6px 10px", fontWeight: 700, color: "#92400e", fontSize: 11 }}>Avg Per {actLabel}</td>
                 <td /><td />
                 {avgTd(avg(sum("enquiryPlanned")))}
                 {avgTd(avg(sum("enquiryActual")))}

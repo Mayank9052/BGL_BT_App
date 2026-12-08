@@ -510,9 +510,13 @@ public class CnEmailService
         string Row(string m, string ap, string ac, string ach) =>
             $"<tr><td style=\"{td}color:#374151;\">{m}</td><td style=\"{td}text-align:right;\">{ap}</td><td style=\"{td}text-align:right;font-weight:700;\">{ac}</td><td style=\"{td}text-align:right;color:#6b7280;\">{ach}</td></tr>";
 
-        var budgetActual = includeActualBudget ? Rs(r.ActualBudget) : "Pending invoice";
-        var cplActual    = includeActualBudget ? Rs(r.ActualCpl)    : "—";
-        var cacActual    = includeActualBudget ? Rs(r.ActualCac)    : "—";
+        // [BTL-2026-12-08] no "Pending invoice": invoice amount when uploaded, else the approved
+        // BGauss amount; CPL / CAC worked out from that amount and the actual leads / retail.
+        var hasInv       = includeActualBudget && r.ActualBudget.HasValue;
+        var amt          = hasInv ? r.ActualBudget!.Value : r.ApprovedBudget;
+        var budgetActual = hasInv ? Rs(amt) : $"{Rs(amt)} (as approved · invoice pending)";
+        var cplActual    = r.ActualLeads  > 0 ? Rs(Math.Round(amt / r.ActualLeads,  0, MidpointRounding.AwayFromZero)) : "—";
+        var cacActual    = r.ActualRetail > 0 ? Rs(Math.Round(amt / r.ActualRetail, 0, MidpointRounding.AwayFromZero)) : "—";
         var budgetAch    = includeActualBudget && r.ActualBudget.HasValue && r.ApprovedBudget > 0
             ? Pct(Math.Round(r.ActualBudget.Value * 100m / r.ApprovedBudget, 1)) : "—";
 
