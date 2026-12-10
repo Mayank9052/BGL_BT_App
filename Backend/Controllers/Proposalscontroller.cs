@@ -739,7 +739,24 @@ public class ProposalsController : ControllerBase
             if (dto.MediaFileUrl  != null) activity.MediaFileUrl  = dto.MediaFileUrl;
             if (dto.MediaFileName != null) activity.MediaFileName = dto.MediaFileName;
             if (dto.MediaFileType != null) activity.MediaFileType = dto.MediaFileType;
-            if (dto.DailyData     != null) activity.DailyData     = dto.DailyData;
+            if (dto.DailyData     != null)
+            {
+                // [BTL-2026-12-10] never lose saved days: merge by date instead of replacing.
+                // Incoming days win; saved days that are MISSING from the incoming list and have
+                // figures are kept (an old/cached page or a changed Actual Start can't wipe them).
+                var (mergedDaily, keptDays, dataMin, dataMax) = MergeDailyData(activity.DailyData, dto.DailyData);
+                activity.DailyData = mergedDaily;
+                if (keptDays > 0)
+                {
+                    _logger.LogWarning("UpdateActuals {Token}/{Activity}: kept {Kept} saved day(s) missing from the incoming DailyData",
+                        proposal.TokenNumber, activity.ActivityType, keptDays);
+                    // Actual dates must cover every day that has data
+                    if (activity.ActualStartDate.HasValue && dataMin.HasValue && dataMin.Value < activity.ActualStartDate.Value)
+                        activity.ActualStartDate = dataMin;
+                    if (activity.ActualEndDate.HasValue && dataMax.HasValue && dataMax.Value > activity.ActualEndDate.Value)
+                        activity.ActualEndDate = dataMax;
+                }
+            }
         }
 
         await _db.SaveChangesAsync();
@@ -1333,6 +1350,63 @@ public class ProposalsController : ControllerBase
 
     private static readonly HashSet<string> NotActivityData =
         new(StringComparer.OrdinalIgnoreCase) { "date", "openingStock", "closingStock", "retailMtd" };
+
+    // [BTL-2026-12-10] Merge saved + incoming DailyData by "date" (yyyy-MM-dd).
+    // Returns the merged JSON, how many saved days were kept, and the min/max date that has data.
+    private static (string Json, int Kept, DateOnly? MinData, DateOnly? MaxData) MergeDailyData(string? saved, string incoming)
+    {
+        static string? DateOf(System.Text.Json.Nodes.JsonNode? n)
+        {
+            if (n is System.Text.Json.Nodes.JsonObject o && o["date"] is System.Text.Json.Nodes.JsonValue v &&
+                v.TryGetValue<string>(out var d) && d.Length >= 10) return d[..10];
+            return null;
+        }
+        static bool HasFigures(System.Text.Json.Nodes.JsonNode? n)
+        {
+            if (n is not System.Text.Json.Nodes.JsonObject o) return false;
+            foreach (var kv in o)
+            {
+                if (string.Equals(kv.Key, "date", StringComparison.OrdinalIgnoreCase) || kv.Value is null) continue;
+                if (kv.Value is System.Text.Json.Nodes.JsonValue v)
+                {
+                    if (v.TryGetValue<double>(out var d) && d > 0) return true;
+                    if (v.TryGetValue<string>(out var s) && double.TryParse(s, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var sd) && sd > 0) return true;
+                }
+            }
+            return false;
+        }
+
+        System.Text.Json.Nodes.JsonArray? inArr, oldArr;
+        try { inArr = System.Text.Json.Nodes.JsonNode.Parse(incoming) as System.Text.Json.Nodes.JsonArray; }
+        catch (System.Text.Json.JsonException) { return (incoming, 0, null, null); }   // not ours to judge — store as sent
+        if (inArr is null || string.IsNullOrWhiteSpace(saved)) return (incoming, 0, null, null);
+        try { oldArr = System.Text.Json.Nodes.JsonNode.Parse(saved) as System.Text.Json.Nodes.JsonArray; }
+        catch (System.Text.Json.JsonException) { return (incoming, 0, null, null); }
+        if (oldArr is null) return (incoming, 0, null, null);
+
+        var incomingDates = new HashSet<string>(inArr.Select(DateOf).Where(d => d is not null).Select(d => d!));
+        var rows = inArr.Where(n => n is not null).Select(n => n!.DeepClone()).ToList();
+        var kept = 0;
+        foreach (var n in oldArr)
+        {
+            var d = DateOf(n);
+            if (d is null || incomingDates.Contains(d) || !HasFigures(n)) continue;
+            rows.Add(n!.DeepClone());
+            kept++;
+        }
+        if (kept == 0) return (incoming, 0, null, null);
+
+        rows = rows.OrderBy(n => DateOf(n) ?? "").ToList();
+        DateOnly? minD = null, maxD = null;
+        foreach (var n in rows.Where(HasFigures))
+            if (DateOnly.TryParseExact(DateOf(n), "yyyy-MM-dd", out var dd))
+            {
+                if (minD is null || dd < minD) minD = dd;
+                if (maxD is null || dd > maxD) maxD = dd;
+            }
+        return (new System.Text.Json.Nodes.JsonArray(rows.ToArray()).ToJsonString(), kept, minD, maxD);
+    }
 
     private static bool HasDailyFigures(string? json)
     {

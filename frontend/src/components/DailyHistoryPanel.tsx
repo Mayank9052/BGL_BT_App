@@ -146,12 +146,21 @@ export function applyDailyChange(entries: DailyEntry[], date: string, key: keyof
   return recalcAll(next);
 }
 
-// Actual Start/End changed → keep rows already filled, add/remove the rest.
+// [BTL-2026-12-10] true when a day has ANY figure entered (used so filled days are never dropped)
+export const dailyEntryHasData = (e: DailyEntry): boolean =>
+  Object.entries(e).some(([k, v]) => k !== "date" && typeof v === "number" && v > 0);
+
+// Actual Start/End changed → blank rows for the new range, filled rows kept.
+// [BTL-2026-12-10] FIX: days OUTSIDE the new range that already have figures are KEPT.
+// Before, moving Actual Start to today deleted every earlier day — dealers reporting day by day
+// lost all previous days on Save. Only blank days outside the range are removed now.
 // Incomplete range → keep existing rows (no data loss while the user is mid-edit).
 export function rebuildDaily(existing: DailyEntry[], start: string, end: string): DailyEntry[] {
   if (!start || !end) return existing;
   const fresh = buildDailyEntries(start, end);
-  return recalcAll(fresh.map((ne) => existing.find((e) => e.date === ne.date) ?? ne));
+  const inRange = fresh.map((ne) => existing.find((e) => e.date === ne.date) ?? ne);
+  const keptOutside = existing.filter((e) => (e.date < start || e.date > end) && dailyEntryHasData(e));
+  return recalcAll([...keptOutside, ...inRange].sort((a, b) => a.date.localeCompare(b.date)));
 }
 
 // ─── LMS chips shown above the Actual-date bar (same as ApproverDashboard) ──

@@ -413,6 +413,9 @@ export default function AnalyticsDashboard() {
     if (isNaN(d.getTime())) return (s || "").slice(0, 10);
     return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
   };
+  // [BTL-2026-12-10] "till today": today's entries count, future-dated rows (tomorrow onwards) never show
+  const todayLocalIso = () => toLocalIso(new Date().toISOString());
+  const notFuture = (iso: string) => (iso || "").slice(0, 10) <= todayLocalIso();
   const inDailyRange = (iso: string) => {
     const d = (iso || "").slice(0, 10);
     const lo = dailyFrom && dailyTo && dailyFrom > dailyTo ? dailyTo : dailyFrom;
@@ -644,7 +647,7 @@ export default function AnalyticsDashboard() {
         let allEntries: DailyEntry[] = [];
         if (dailyData) { try { allEntries = JSON.parse(dailyData); } catch {} }
         // [BTL-2026-10-26] custom date range — rows, totals and the dealer sheet use only days inside the range
-        const entries = allEntries.filter(e => inDailyRange(e.date));
+        const entries = allEntries.filter(e => inDailyRange(e.date) && notFuture(e.date));   // [BTL-2026-12-10] up to today
 
         const totalEnqPlanned = entries.reduce((s,e)=>s+(e.enquiryPlanned||0),0);
         const totalEnqActual  = entries.reduce((s,e)=>s+(e.enquiryActual||0),0);
@@ -906,7 +909,27 @@ export default function AnalyticsDashboard() {
       "trPlanned","trActual","trPerCanopy","bookToday","bookInHand","retailToday","retailMtdAct","retailMtd","retailRatePerCanopy",
       "activityDay","closingStock","leads","punched","gap","convPct","photos"]), []),
     { storageKey: "an_daily", pageSize: 25, resetOn: [dailySearch, dailyStateSel, dailyDealerSel, dailyActTypeSel, dailyFrom, dailyTo] });
-  const ddTbl = useSortPage<DailyEntry>(selectedDealerDaily?.dailyEntries ?? EMPTY_ENTRIES,
+  // [BTL-2026-12-10] Dealer daily sheet = the activity's FULL post-activity, same as /approver:
+  // every saved day (not cut by the From–To filter) + one row for each date on which photos /
+  // invoices were uploaded but no figures were entered, so uploads always show on their own date.
+  const sheetEntries = useMemo<DailyEntry[]>(() => {
+    const r = selectedDealerDaily;
+    if (!r) return EMPTY_ENTRIES;
+    const byDate = new Map<string, DailyEntry>();
+    const today = todayLocalIso();
+    for (const e of r.allEntries ?? []) {
+      const d = (e.date || "").slice(0, 10);
+      if (d && d <= today) byDate.set(d, { ...e, date: d });   // up to and including today
+    }
+    for (const m of r.allMedia ?? []) {
+      const d = toLocalIso(m.capturedAt);
+      if (d && d <= today && !byDate.has(d)) byDate.set(d, { date: d, enquiryPlanned: 0, enquiryActual: 0,
+        testDrivePlanned: 0, testDriveActual: 0, bookingActual: 0, retailActual: 0, leadsPunched: 0 });
+    }
+    return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDealerDaily]);
+  const ddTbl = useSortPage<DailyEntry>(sheetEntries,
     useMemo(() => byKeys<DailyEntry>(["date","openingStock","setupCount","enquiryPlanned","enquiryActual","walkIn","inLms","enquiryGap","enquiryHot","revisedHot",
       "testDrivePlanned","testDriveActual","bookingActual","bookingInHand","retailMtdActivity","retailMtd"]), []),
     { storageKey: "an_dealer_daily", pageSize: 50, resetOn: [selectedDealerDaily] });
@@ -1619,6 +1642,11 @@ export default function AnalyticsDashboard() {
                             <td className="an-td-muted">{row.sr}</td>
                             <td className="an-td-bold">{row.dealer}</td>
                             <td className="an-td-bold">{row.activityType}
+                              {/* [BTL-2026-12-10] figures exist, but on dates outside From–To */}
+                              {(()=>{ if (row.dailyEntries.length>0) return null;
+                                const n=(row.allEntries??[]).filter(e=>Object.entries(e).some(([k,v])=>k!=="date"&&typeof v==="number"&&v>0)).length;
+                                return n>0 ? <div style={{ fontSize:10,color:"#64748b",fontWeight:600,marginTop:2 }}>
+                                  📅 {n} day{n!==1?"s":""} entered outside the selected dates — click to view</div> : null; })()}
                               {/* [BTL-2026-12-08] post-activity status */}
                               <div style={{ marginTop:3 }}>
                                 <span style={{ fontSize:10,fontWeight:700,padding:"1px 7px",borderRadius:9,whiteSpace:"nowrap",
@@ -1716,7 +1744,7 @@ export default function AnalyticsDashboard() {
               ← Back to summary
             </button>
             <span style={{ fontSize:12, color:"#64748b" }}>
-              {selectedDealerDaily.state} · {selectedDealerDaily.activityType} · Live daily history
+              {selectedDealerDaily.state} · {selectedDealerDaily.activityType} · Full post-activity — all dates, incl. photo / invoice upload days
             </span>
             <div style={{ marginLeft:"auto" }}>
               <DownloadReportButton
@@ -1724,7 +1752,7 @@ export default function AnalyticsDashboard() {
                 title={`${selectedDealerDaily.dealer}, ${selectedDealerDaily.location} — Daily Activity`}
                 columns={dealerDailyExportColumns.map((c) => c.key === "setupCount"
                   ? { ...c, header: selectedDealerDaily.activityType || c.header } : c)}
-                rows={selectedDealerDaily.dailyEntries.map((entry) => ({
+                rows={sheetEntries.map((entry) => ({
                   date: entry.date,
                   openingStock: entry.openingStock || 0,
                   setupCount: entry.setupCount || 0,
@@ -1750,12 +1778,12 @@ export default function AnalyticsDashboard() {
               ONE shared `totals` object so the KPI cards, the Total row, and
               the Avg row always agree. Totals cover ALL days, not just the page. ── */}
           {(() => {
-            const entries = selectedDealerDaily.dailyEntries;
+            const entries = sheetEntries;   // [BTL-2026-12-10] full history, not the From–To slice
             // [BTL-2026-10-27b] photos grouped by LOCAL (IST) date → day counts + "other dates" = Total
-            const sheetPhotos = selectedDealerDaily.media
+            const sheetPhotos = selectedDealerDaily.allMedia
               .filter(m => isImageType(m.fileType) || isVideoType(m.fileType))
               .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
-            const sheetFiles = selectedDealerDaily.media.filter(m => !isImageType(m.fileType) && !isVideoType(m.fileType));
+            const sheetFiles = selectedDealerDaily.allMedia.filter(m => !isImageType(m.fileType) && !isVideoType(m.fileType));
             const entryDates = new Set(entries.map(e => (e.date || "").slice(0, 10)));
             const photosOn = (d: string) => sheetPhotos.filter(m => toLocalIso(m.capturedAt) === d);
             const filesOn  = (d: string) => sheetFiles.filter(m => toLocalIso(m.capturedAt) === d);
@@ -1862,7 +1890,7 @@ export default function AnalyticsDashboard() {
                 {entries.length === 0 ? (
                   <div className="an-card" style={{ textAlign:"center",padding:"40px 20px",color:"#9ca3af" }}>
                     <div style={{ fontSize:32,marginBottom:10 }}>📋</div>
-                    <div style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>No daily entries yet for this activity</div>
+                    <div style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>No post-activity figures or uploads yet for this activity</div>
                   </div>
                 ) : (
               <>

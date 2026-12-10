@@ -682,7 +682,11 @@ export default function ApproverDashboard() {
     const fresh=buildDailyEntries(startDate,endDate);
     setActualsData((prev)=>{
       const existing=prev[activityId]?.dailyEntries??[];
-      const merged=fresh.map((ne)=>existing.find((e)=>e.date===ne.date)??ne);
+      // [BTL-2026-12-10] keep days outside the new range that already have figures (never drop data)
+      const inRange=fresh.map((ne)=>existing.find((e)=>e.date===ne.date)??ne);
+      const keptOutside=existing.filter((e)=>(e.date<startDate||e.date>endDate)&&
+        Object.entries(e).some(([k,v])=>k!=="date"&&typeof v==="number"&&v>0));
+      const merged=(startDate&&endDate)?[...keptOutside,...inRange].sort((x,y)=>x.date.localeCompare(y.date)):existing;
       return {...prev,[activityId]:{...prev[activityId],
         dailyEntries:recalcRetailMtd(recalcEnquiryGap(recalcBookingInHand(merged)))}};
     });
