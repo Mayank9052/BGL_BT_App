@@ -106,7 +106,7 @@
 /* ─── Stats ──────────────────────────────────────────────────────────────── */
 .ap-stats {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));  /* [BTL-2026-12-02] 7 cards */
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));  /* [BTL-2026-12-10] 10 cards */
   gap: 10px;
   margin-bottom: 16px;
 }

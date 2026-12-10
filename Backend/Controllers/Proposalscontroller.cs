@@ -1580,7 +1580,9 @@ public class ProposalsController : ControllerBase
             a.MediaFiles.Select(m => new ActivityMediaDto(
                 m.Id, m.FileUrl, m.FileName, m.FileType,
                 m.CapturedAt, m.Latitude, m.Longitude, m.LocationAccuracyMeters)).ToList(),
-            a.DailyData
+            a.DailyData,
+            a.CnStatus.ToString(),                 // [BTL-2026-12-10] post-activity approval status
+            a.CnRsmDecidedAt, a.CnRsmDecidedByEmail, a.CnRsmDecisionNote
         )).ToList()
     );
 }

@@ -30,5 +30,10 @@ public record ActivityResponseDto(
     [property: JsonPropertyName("mediaFileName")]    string?   MediaFileName,
     [property: JsonPropertyName("mediaFileType")]    string?   MediaFileType,
     [property: JsonPropertyName("mediaFiles")]       List<ActivityMediaDto> MediaFiles,
-    [property: JsonPropertyName("dailyData")]  string? DailyData = null
+    [property: JsonPropertyName("dailyData")]  string? DailyData = null,
+    // [BTL-2026-12-10] post-activity approval (existing CN workflow) for list pages
+    [property: JsonPropertyName("cnStatus")]            string?         CnStatus            = null,
+    [property: JsonPropertyName("cnRsmDecidedAt")]      DateTimeOffset? CnRsmDecidedAt      = null,
+    [property: JsonPropertyName("cnRsmDecidedByEmail")] string?         CnRsmDecidedByEmail = null,
+    [property: JsonPropertyName("cnRsmDecisionNote")]   string?         CnRsmDecisionNote   = null
 );

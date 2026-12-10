@@ -20,6 +20,7 @@ import {
 import "./ApproverDashboard.css";
 import { fetchDealerUsers } from "../services/dealerAuthService";
 import CnPanel from "../components/CnPanel";
+import { activityPaApproval, proposalPaApproval, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
 import { forwardNow, type ForwardSummaryMailResult } from "../services/forwardSummaryService";   // [BTL-2026-10-27e]
 import ForwardSummaryStatus from "../components/ForwardSummaryStatus";
 import MultiSelectDropdown from "../components/MultiSelectDropdown";   // [BTL-2026-10-26c]
@@ -56,6 +57,10 @@ const isActivityPostDone = (a: ProposalResponse["activities"][number]) =>
   !!a.actualStartDate && !!a.actualEndDate && hasDailyFigures((a as any).dailyData);
 const isPostDone = (p: ProposalResponse) =>
   p.status === "Approved" && (p.activities?.length ?? 0) > 0 && p.activities.every(isActivityPostDone);
+// [BTL-2026-12-10] post-activity APPROVAL (RSM decision in the CN workflow), whole proposal
+const proposalPa = (p: ProposalResponse) => p.status !== "Approved" ? "NotSubmitted" as const
+  : proposalPaApproval((p.activities ?? []).map((a) => activityPaApproval(a, isActivityPostDone(a))));
+const PA_OPTIONS = [PA_LABEL.Approved, PA_LABEL.Pending, PA_LABEL.Rejected, PA_LABEL.NotSubmitted];
 const num     = (v: string | number) => { const n = parseFloat(String(v)); return Number.isFinite(n) ? n : 0; };
 const fmtDate = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -395,10 +400,18 @@ export default function ApproverDashboard() {
   const filterStatus = statusSel.length === 1 ? statusSel[0] : "All";
   // [BTL-2026-12-02] post-activity view: "" = off, else Submitted / Pending (approved proposals only)
   const [postSel, setPostSel] = useState<"" | "Submitted" | "Pending">("");
-  const setFilterStatus = (s: string) => { setPostSel(""); setStatusSel(s === "All" ? [] : [s]); };
+  // [BTL-2026-12-10] post-activity approval filter (Approved / Approval pending / Rejected / Not submitted)
+  const [paSel, setPaSel] = useState<string[]>([]);
+  const setFilterStatus = (s: string) => { setPostSel(""); setPaSel([]); setStatusSel(s === "All" ? [] : [s]); };
   const showPost = (v: "Submitted" | "Pending") => {
+    setPaSel([]);
     if (postSel === v) { setPostSel(""); return; }
     setPostSel(v); setStatusSel(["Approved"]);
+  };
+  const showPa = (label: string) => {
+    setPostSel("");
+    if (paSel.length === 1 && paSel[0] === label) { setPaSel([]); return; }
+    setPaSel([label]); setStatusSel(["Approved"]);
   };
   useEffect(() => {
     fetchDealerStatus(instance).then((rows) => setIsDealerInactive(() => buildInactiveMatcher(rows))).catch(() => {});
@@ -532,9 +545,10 @@ export default function ApproverDashboard() {
   }),[proposals,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo]);
   const baseFiltered = useMemo(()=>!statusSel.length ? scopeFiltered
     : scopeFiltered.filter((p)=>statusSel.includes(p.status)),[scopeFiltered,statusSel]);
-  const filtered = useMemo(() => !postSel ? baseFiltered
-    : baseFiltered.filter((p) => p.status === "Approved" && (isPostDone(p) === (postSel === "Submitted"))),
-    [baseFiltered, postSel]);
+  const filtered = useMemo(() => baseFiltered
+    .filter((p) => !postSel || (p.status === "Approved" && (isPostDone(p) === (postSel === "Submitted"))))
+    .filter((p) => !paSel.length || (p.status === "Approved" && paSel.includes(PA_LABEL[proposalPa(p)]))),
+    [baseFiltered, postSel, paSel]);
   // [BTL-2026-12-02] state-wise + dealer-wise post-activity breakdown (follows the filters above)
   const postBreakdown = useMemo(() => {
     const approved = baseFiltered.filter((p) => p.status === "Approved");
@@ -587,6 +601,9 @@ export default function ApproverDashboard() {
       needsRevision:src.filter((p)=>p.status==="NeedsRevision").length,
       postDone:approved.filter(isPostDone).length,
       postPending:approved.filter((p)=>!isPostDone(p)).length,
+      paApproved:approved.filter((p)=>proposalPa(p)==="Approved").length,      // [BTL-2026-12-10]
+      paPending:approved.filter((p)=>proposalPa(p)==="Pending").length,
+      paRejected:approved.filter((p)=>proposalPa(p)==="Rejected").length,
       totalBudget:approved.reduce((s,p)=>s+p.totalBudget,0) };
   },[scopeFiltered]);
   const editTotals = useMemo(()=>{
@@ -1137,10 +1154,11 @@ export default function ApproverDashboard() {
     cpl:        (p: ProposalResponse) => p.cpl,
     dealerReq:  (p: ProposalResponse) => ((p as any).dealerSentBack ? 1 : 0),
     status:     (p: ProposalResponse) => (p.status === "NeedsRevision" ? "Needs revision" : p.status),
+    paApproval: (p: ProposalResponse) => (p.status === "Approved" ? PA_LABEL[proposalPa(p)] : ""),
   }), []);
   const tbl = useSortPage(filtered, apGetters, {
     storageKey: "approver", pageSize: 25,
-    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter],
+    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter, paSel, postSel],
   });
   const sp = { sortKey: tbl.sortKey, sortDir: tbl.sortDir, onSort: tbl.onSort };
 
@@ -1323,6 +1341,10 @@ export default function ApproverDashboard() {
               <StatCard label="Approved" value={stats.approved} color="green" active={filterStatus==="Approved"&&!postSel} onClick={()=>setFilterStatus("Approved")}/>
               <StatCard label="Post-activity submitted" value={stats.postDone} color="teal" active={postSel==="Submitted"} onClick={()=>showPost("Submitted")}/>
               <StatCard label="Post-activity pending" value={stats.postPending} color="orange" active={postSel==="Pending"} onClick={()=>showPost("Pending")}/>
+              {/* [BTL-2026-12-10] post-activity APPROVAL (RSM decision) */}
+              <StatCard label="Post-activity approved" value={stats.paApproved} color="green" active={paSel.length===1&&paSel[0]===PA_LABEL.Approved} onClick={()=>showPa(PA_LABEL.Approved)}/>
+              <StatCard label="Post-activity approval pending" value={stats.paPending} color="amber" active={paSel.length===1&&paSel[0]===PA_LABEL.Pending} onClick={()=>showPa(PA_LABEL.Pending)}/>
+              <StatCard label="Post-activity rejected" value={stats.paRejected} color="red" active={paSel.length===1&&paSel[0]===PA_LABEL.Rejected} onClick={()=>showPa(PA_LABEL.Rejected)}/>
               <StatCard label="Rejected" value={stats.rejected} color="red" active={filterStatus==="Rejected"} onClick={()=>setFilterStatus("Rejected")}/>
               {isAdmin?<StatCard label="Approved budget" value={inr(stats.totalBudget)} color="navy" active={filterStatus==="Approved"&&!postSel} onClick={()=>setFilterStatus("Approved")}/>
                 :<StatCard label="Needs revision" value={stats.needsRevision} color="orange" active={filterStatus==="NeedsRevision"} onClick={()=>setFilterStatus("NeedsRevision")}/>}
@@ -1335,6 +1357,8 @@ export default function ApproverDashboard() {
               <MultiSelectDropdown label="Years" options={years} value={yearSel} onChange={setYearSel} width={120}/>
               <MultiSelectDropdown label="States" options={statesList.filter(s=>s!=="All")} value={stateSel} onChange={setStateSel} width={160}/>
               <MultiSelectDropdown label="Dealer Status" options={["Active","Inactive"]} value={dealerStatusSel} onChange={setDealerStatusSel} width={150}/>
+              <MultiSelectDropdown label="Post-Activity Approval" options={PA_OPTIONS} value={paSel}
+                onChange={(v)=>{ setPaSel(v); if (v.length) { setPostSel(""); setStatusSel(["Approved"]); } }} width={200}/>
               <button className="ap-refresh-btn" onClick={loadProposals}>↻ Refresh</button>
               {isChecker&&(
                 <button type="button" onClick={handleSendForwardSummary} disabled={summarySending||forwardedPendingCount===0}
@@ -1590,9 +1614,10 @@ export default function ApproverDashboard() {
                   <SortTh k="cpl"        label="CPL"    align="right" className="ap-num" {...sp}/>
                   {isAdmin&&<SortTh k="dealerReq" label="Dealer Req." {...sp}/>}
                   <SortTh k="status"     label="Status"            {...sp}/>
+                  <SortTh k="paApproval" label="Post-Activity"     {...sp}/>
                 </tr></thead>
                 <tbody>
-                  {filtered.length===0&&(<tr><td colSpan={(isAdmin?(isChecker?17:16):12)+(isSuperAdmin?1:0)} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
+                  {filtered.length===0&&(<tr><td colSpan={(isAdmin?(isChecker?18:17):13)+(isSuperAdmin?1:0)} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
                   {tbl.pageRows.map((p)=>{
                     const isPending=p.status==="Pending"; const isChecked=selectedIds.has(p.id);
                     return (
@@ -1682,6 +1707,12 @@ export default function ApproverDashboard() {
                         <td className="ap-num" style={NOWRAP}>{inr(p.cpl)}</td>
                         {isAdmin&&<td>{dealerSentBack(p)?<span style={{ fontSize:11,color:"#92400e",background:"#fef9c3",padding:"2px 8px",borderRadius:10,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap" }} onClick={(e)=>{ e.stopPropagation(); openModal(p); }}>↩ View request</span>:<span style={{ color:"#cbd5e1",fontSize:11 }}>—</span>}</td>}
                         <td><span className={statusClass(p.status)}>{p.status==="NeedsRevision"?"Needs revision":p.status}</span></td>
+                        {/* [BTL-2026-12-10] post-activity approval — hover shows each activity, who decided, when, note */}
+                        <td>{p.status==="Approved"
+                          ? <PaBadge small status={proposalPa(p)}
+                              title={(p.activities??[]).map((a)=>{ const s=activityPaApproval(a,isActivityPostDone(a));
+                                const d=paDetail(a); return `${a.activityType}: ${PA_LABEL[s]}${d?` ${d}`:""}`; }).join("\n")}/>
+                          : <span style={{ color:"#cbd5e1" }}>—</span>}</td>
                       </tr>
                     );
                   })}
@@ -1950,6 +1981,9 @@ export default function ApproverDashboard() {
                                   <span style={{ background:"#16a34a",color:"#fff",borderRadius:4,padding:"2px 8px",fontSize:11,fontWeight:700 }}>📋 Post-Activity</span>
                                   <span style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>{a.activityType}</span>
                                   {a.category&&<span style={{ fontSize:10,fontWeight:700,padding:"2px 8px",borderRadius:3,background:a.category==="ATL"?"#eff6ff":"#dcfce7",color:a.category==="ATL"?"#1e40af":"#166534" }}>{a.category}</span>}
+                                  {/* [BTL-2026-12-10] post-activity approval of this activity */}
+                                  {selected.status==="Approved"&&(()=>{ const s=activityPaApproval(a,isActivityPostDone(a)); const d=paDetail(a);
+                                    return <PaBadge status={s} title={`${PA_LABEL[s]}${d?` ${d}`:""}`}/>; })()}
                                   <span style={{ fontSize:11,color:"#6b7280",marginLeft:"auto" }}>Planned: {fmtDate(a.startDate)} → {fmtDate(a.endDate)}</span>
                                 </div>
 

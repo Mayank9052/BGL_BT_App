@@ -17,6 +17,7 @@ import { getDealerToken } from "../services/dealerAuthService";
 import { API_BASE_URL } from "../authConfig";
 import type { ProposalResponse } from "../services/proposalService";
 import CnPanel from "../components/CnPanel";
+import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
 import { fetchCnReport, type CnReportRow } from "../services/cnService";
 import DailyHistoryPanel, {
   LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
@@ -768,6 +769,13 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                         </div>
                         <div style={{ fontSize: 10, color: "#6b7280", alignSelf: "center", lineHeight: 1.4 }}>Allowed:<br /><strong style={{ color: "#166534" }}>{range.label}</strong></div>
                         {(a.actualStartDate || a.actualEndDate) && <div style={{ fontSize: 11, color: "#166534", fontWeight: 600 }}>✓ {fmtDate(a.actualStartDate)} → {fmtDate(a.actualEndDate)}</div>}
+                        {/* [BTL-2026-12-10] post-activity approval status (RSM decision) */}
+                        {(()=>{ const s=activityPaApproval(a,activityPostDone(a)); const d=paDetail(a);
+                          return <div style={{ display:"flex",alignItems:"center",gap:6 }}>
+                            <span style={{ fontSize:10,color:"#6b7280",fontWeight:700,textTransform:"uppercase" }}>Approval</span>
+                            <PaBadge status={s} title={`${PA_LABEL[s]}${d?` ${d}`:""}`}/>
+                            {s==="Rejected"&&(a as any).cnRsmDecisionNote&&<span style={{ fontSize:11,color:"#991b1b" }}>{String((a as any).cnRsmDecisionNote)}</span>}
+                          </div>; })()}
 
                         <div style={{ display: "flex", gap: 7, marginLeft: "auto", flexWrap: "wrap", alignItems: "center" }}>
                           <button onClick={() => toggleActualsPanel(a.id, "photos")} style={{ display: "flex", alignItems: "center", gap: 5, background: openActualsPanel[a.id] === "photos" ? "#16a34a" : "#fff", color: openActualsPanel[a.id] === "photos" ? "#fff" : "#166534", border: "1.5px solid #16a34a", borderRadius: 7, padding: "5px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>

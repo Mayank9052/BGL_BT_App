@@ -11,6 +11,7 @@ import * as XLSX from "xlsx";
 import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-11-02]
 import "./DealerDashboard.css";
 import CnPanel from "../components/CnPanel";
+import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
 import DailyHistoryPanel, {
   LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
 } from "../components/DailyHistoryPanel";
@@ -1318,6 +1319,13 @@ export default function DealerDashboard() {
                         {(a.actualStartDate||a.actualEndDate)&&(
                           <div style={{ fontSize:11,color:"#166534",fontWeight:600 }}>✓ {fmtDate(a.actualStartDate)} → {fmtDate(a.actualEndDate)}</div>
                         )}
+                        {/* [BTL-2026-12-10] post-activity approval status (RSM decision) */}
+                        {(()=>{ const s=activityPaApproval(a,activityPostDone(a)); const d=paDetail(a);
+                          return <div style={{ display:"flex",alignItems:"center",gap:6 }}>
+                            <span style={{ fontSize:10,color:"#6b7280",fontWeight:700,textTransform:"uppercase" }}>Approval</span>
+                            <PaBadge status={s} title={`${PA_LABEL[s]}${d?` ${d}`:""}`}/>
+                            {s==="Rejected"&&(a as any).cnRsmDecisionNote&&<span style={{ fontSize:11,color:"#991b1b" }}>{String((a as any).cnRsmDecisionNote)}</span>}
+                          </div>; })()}
 
                         <div style={{ display:"flex",gap:7,marginLeft:"auto",flexWrap:"wrap",alignItems:"center" }}>
                           <button onClick={()=>toggleActualsPanel(a.id,"photos")}
