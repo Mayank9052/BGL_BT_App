@@ -909,9 +909,9 @@ export default function AnalyticsDashboard() {
       "trPlanned","trActual","trPerCanopy","bookToday","bookInHand","retailToday","retailMtdAct","retailMtd","retailRatePerCanopy",
       "activityDay","closingStock","leads","punched","gap","convPct","photos"]), []),
     { storageKey: "an_daily", pageSize: 25, resetOn: [dailySearch, dailyStateSel, dailyDealerSel, dailyActTypeSel, dailyFrom, dailyTo] });
-  // [BTL-2026-12-10] Dealer daily sheet = the activity's FULL post-activity, same as /approver:
-  // every saved day (not cut by the From–To filter) + one row for each date on which photos /
-  // invoices were uploaded but no figures were entered, so uploads always show on their own date.
+  // [BTL-2026-12-10] Dealer daily sheet = the activity's post-activity for the selected From–To
+  // (default: this month up to today; "All dates" = everything up to today) + one row for each date
+  // on which photos / invoices were uploaded but no figures were entered.
   const sheetEntries = useMemo<DailyEntry[]>(() => {
     const r = selectedDealerDaily;
     if (!r) return EMPTY_ENTRIES;
@@ -919,20 +919,47 @@ export default function AnalyticsDashboard() {
     const today = todayLocalIso();
     for (const e of r.allEntries ?? []) {
       const d = (e.date || "").slice(0, 10);
-      if (d && d <= today) byDate.set(d, { ...e, date: d });   // up to and including today
+      if (d && d <= today && inDailyRange(d)) byDate.set(d, { ...e, date: d });   // in From–To, up to today
     }
     for (const m of r.allMedia ?? []) {
       const d = toLocalIso(m.capturedAt);
-      if (d && d <= today && !byDate.has(d)) byDate.set(d, { date: d, enquiryPlanned: 0, enquiryActual: 0,
+      if (d && d <= today && inDailyRange(d) && !byDate.has(d)) byDate.set(d, { date: d, enquiryPlanned: 0, enquiryActual: 0,
         testDrivePlanned: 0, testDriveActual: 0, bookingActual: 0, retailActual: 0, leadsPunched: 0 });
     }
     return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDealerDaily]);
+  }, [selectedDealerDaily, dailyFrom, dailyTo]);
   const ddTbl = useSortPage<DailyEntry>(sheetEntries,
     useMemo(() => byKeys<DailyEntry>(["date","openingStock","setupCount","enquiryPlanned","enquiryActual","walkIn","inLms","enquiryGap","enquiryHot","revisedHot",
       "testDrivePlanned","testDriveActual","bookingActual","bookingInHand","retailMtdActivity","retailMtd"]), []),
-    { storageKey: "an_dealer_daily", pageSize: 50, resetOn: [selectedDealerDaily] });
+    { storageKey: "an_dealer_daily", pageSize: 50, resetOn: [selectedDealerDaily, dailyFrom, dailyTo] });
+  // [BTL-2026-12-10] From–To + quick chips, also shown on the dealer daily sheet (same state as the summary)
+  const renderDailyRangeBar = () => {
+    const t = new Date();
+    const iso = (d: Date) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
+    const y = new Date(t); y.setDate(t.getDate() - 1);
+    const chip = (lbl: string, f: string, to: string) => (
+      <button key={lbl} type="button" onClick={() => { setDailyFrom(f); setDailyTo(to); }}
+        style={{ height:28,padding:"0 10px",borderRadius:14,border:"1px solid #e2e8f0",fontSize:11,fontWeight:600,cursor:"pointer",
+          background:dailyFrom===f&&dailyTo===to?"#0a2540":"#fff",color:dailyFrom===f&&dailyTo===to?"#fff":"#374151" }}>{lbl}</button>);
+    return (
+      <div style={{ display:"flex",alignItems:"center",gap:6,flexWrap:"wrap" }}>
+        <div style={{ display:"flex",alignItems:"center",gap:6,height:34,padding:"0 8px",border:`1.5px solid ${dailyRangeActive?"#2563eb":"#e2e8f0"}`,
+          borderRadius:8,background:dailyRangeActive?"#eff6ff":"#fff" }}>
+          <span style={{ fontSize:11,color:"#64748b",fontWeight:700 }}>From</span>
+          <input type="date" value={dailyFrom} max={dailyTo||undefined} onChange={e=>setDailyFrom(e.target.value)}
+            style={{ border:"none",background:"transparent",fontSize:12,fontFamily:"inherit",outline:"none" }}/>
+          <span style={{ fontSize:11,color:"#64748b",fontWeight:700 }}>To</span>
+          <input type="date" value={dailyTo} min={dailyFrom||undefined} onChange={e=>setDailyTo(e.target.value)}
+            style={{ border:"none",background:"transparent",fontSize:12,fontFamily:"inherit",outline:"none" }}/>
+        </div>
+        {chip("Today", iso(t), iso(t))}
+        {chip("Yesterday", iso(y), iso(y))}
+        {chip("MTD", iso(new Date(t.getFullYear(), t.getMonth(), 1)), iso(t))}
+        {chip("All dates", "", "")}
+      </div>
+    );
+  };
   const leadTbl = useSortPage(leadTableRows,
     useMemo(() => byKeys<LeadReportRow>(["state","leadsMonthTarget","leadsMtdTarget","walkinTarget","walkinMtdT","walkinMtdA","btlTarget","btlMtdT","btlMtdA",
       "referralTarget","referralMtdT","referralMtdA","atlTarget","atlMtdT","atlMtdA","digitalTarget","digitalMtdT","digitalMtdA",
@@ -1744,8 +1771,12 @@ export default function AnalyticsDashboard() {
               ← Back to summary
             </button>
             <span style={{ fontSize:12, color:"#64748b" }}>
-              {selectedDealerDaily.state} · {selectedDealerDaily.activityType} · Full post-activity — all dates, incl. photo / invoice upload days
+              {selectedDealerDaily.state} · {selectedDealerDaily.activityType} ·{" "}
+              {dailyFrom || dailyTo
+                ? <>{dailyFrom ? dailyFrom.split("-").reverse().join(".") : "…"} to {dailyTo ? dailyTo.split("-").reverse().join(".") : "today"}</>
+                : "All dates up to today"} · incl. photo / invoice upload days
             </span>
+            {renderDailyRangeBar()}
             <div style={{ marginLeft:"auto" }}>
               <DownloadReportButton
                 filename={`${selectedDealerDaily.dealer.replace(/[^a-z0-9]/gi,"_")}_Daily_Activity`}
@@ -1780,10 +1811,11 @@ export default function AnalyticsDashboard() {
           {(() => {
             const entries = sheetEntries;   // [BTL-2026-12-10] full history, not the From–To slice
             // [BTL-2026-10-27b] photos grouped by LOCAL (IST) date → day counts + "other dates" = Total
+            const inSheet = (m: ProofMedia) => { const d = toLocalIso(m.capturedAt); return inDailyRange(d) && notFuture(d); };
             const sheetPhotos = selectedDealerDaily.allMedia
-              .filter(m => isImageType(m.fileType) || isVideoType(m.fileType))
+              .filter(m => inSheet(m) && (isImageType(m.fileType) || isVideoType(m.fileType)))
               .sort((a, b) => a.capturedAt.localeCompare(b.capturedAt));
-            const sheetFiles = selectedDealerDaily.allMedia.filter(m => !isImageType(m.fileType) && !isVideoType(m.fileType));
+            const sheetFiles = selectedDealerDaily.allMedia.filter(m => inSheet(m) && !isImageType(m.fileType) && !isVideoType(m.fileType));
             const entryDates = new Set(entries.map(e => (e.date || "").slice(0, 10)));
             const photosOn = (d: string) => sheetPhotos.filter(m => toLocalIso(m.capturedAt) === d);
             const filesOn  = (d: string) => sheetFiles.filter(m => toLocalIso(m.capturedAt) === d);
@@ -1890,7 +1922,11 @@ export default function AnalyticsDashboard() {
                 {entries.length === 0 ? (
                   <div className="an-card" style={{ textAlign:"center",padding:"40px 20px",color:"#9ca3af" }}>
                     <div style={{ fontSize:32,marginBottom:10 }}>📋</div>
-                    <div style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>No post-activity figures or uploads yet for this activity</div>
+                    <div style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>No post-activity figures or uploads for the selected dates</div>
+                    {(selectedDealerDaily.allEntries?.length ?? 0) > 0 && (dailyFrom || dailyTo) && (
+                      <button type="button" onClick={() => { setDailyFrom(""); setDailyTo(""); }}
+                        style={{ marginTop:10,height:30,padding:"0 14px",borderRadius:15,border:"1px solid #2563eb",background:"#eff6ff",
+                          color:"#1d4ed8",fontSize:12,fontWeight:700,cursor:"pointer" }}>Show all dates</button>)}
                   </div>
                 ) : (
               <>
