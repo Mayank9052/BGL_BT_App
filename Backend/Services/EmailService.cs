@@ -100,6 +100,12 @@ public class EmailService : IEmailService
         return Task.FromResult<(bool, string?)>((false, "SMTP not supported for activity-sheet notification. Use Graph."));
     }
 
+    // [BTL-2026-12-12] Missing post-activity details — SMTP not supported
+    public Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
+        Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName)
+        => Task.FromResult<(bool, string?)>((false, "SMTP not supported. Use Graph."));
+
     // [BTL-2026-12-02] Post-activity submitted — SMTP not supported
     public Task<(bool Sent, string? Error)> SendPostActivitySubmittedMailAsync(
         Proposal p, string actorEmail, string actorName, string graphToken)

@@ -18,6 +18,8 @@ import { API_BASE_URL } from "../authConfig";
 import type { ProposalResponse } from "../services/proposalService";
 import CnPanel from "../components/CnPanel";
 import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
+import RoleStatusBoard, { stageMatch, type Stage } from "../components/RoleStatusBoard";   // [BTL-2026-12-12]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem } from "../components/PostActivityChecks";
 import { fetchCnReport, type CnReportRow } from "../services/cnService";
 import DailyHistoryPanel, {
   LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
@@ -143,6 +145,10 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
 
   const [activeFilter, setActiveFilter] = useState<ActiveFilter>("All");
+  // [BTL-2026-12-12] status-tracker filter · Actual Budget inputs · missing-details popup
+  const [stage, setStage] = useState<Stage>("");
+  const [actualBudgets, setActualBudgets] = useState<Record<string, string>>({});
+  const [missingPopup, setMissingPopup] = useState<MissingItem[] | null>(null);
   const [monthFilter, setMonthFilter] = useState(MONTHS[new Date().getMonth()]);   // [BTL-2026-10-26c] default = current month
   const [yearFilter, setYearFilter] = useState(String(new Date().getFullYear()));
   const [search, setSearch] = useState("");
@@ -162,7 +168,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
 
   // [BTL-2026-11-30] Maker edit: Pending + not yet forwarded to the Final Approver, or sent back (NeedsRevision)
   const canEdit = (p: ProposalResponse) =>
-    p.status === "NeedsRevision" || (p.status === "Pending" && !p.checkedByEmail);
+    p.status === "NeedsRevision" || p.status === "Pending";   // [BTL-2026-12-12] until the final decision
 
   const showToast = (msg: string, ok: boolean) => { setToast({ msg, ok }); setTimeout(() => setToast(null), 3500); };
 
@@ -207,10 +213,11 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
 
   const baseFiltered = useMemo(() => proposals.filter((p) => {
     if (activeFilter !== "All" && p.status !== activeFilter) return false;
+    if (stage && !stageMatch(p, stage)) return false;   // [BTL-2026-12-12]
     if (monthFilter !== "All" && p.month !== monthFilter) return false;
     if (yearFilter !== "All" && (p as any).year !== yearFilter) return false;
     return true;
-  }), [proposals, activeFilter, monthFilter, yearFilter]);
+  }), [proposals, activeFilter, stage, monthFilter, yearFilter]);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -219,7 +226,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   }, [baseFiltered, search]);
 
   const hasFilter = activeFilter !== "All" || monthFilter !== "All" || yearFilter !== "All";
-  const clearAll = () => { setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setSearch(""); };
+  const clearAll = () => { setStage(""); setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setSearch(""); };
 
   // ── [BTL-2026-11-02] sorting + pagination — default order: newest first; click a header ▲ → ▼ → off ──
   const sortedByDate = useMemo(() => [...filtered].sort((a, b) =>
@@ -391,7 +398,8 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   };
 
   // ── Save actuals — backend route is PATCH ──────────────────────────────────
-  const saveActuals = async () => {
+  useEffect(() => { setActualBudgets(selected ? budgetsFrom(selected.activities) : {}); }, [selected]);
+  const saveActuals = async (opts?: { skipCheck?: boolean }) => {
     if (!selected || actualsLoading) return;
     {
       const rng = getActualDateRange(selected.month, (selected as any).year);
@@ -406,6 +414,11 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
       });
       if (badOrder) { showToast(`"${badOrder.activityType}": Actual End cannot be before Actual Start.`, false); return; }
     }
+    // [BTL-2026-12-12] something missing → popup first (Go back / Save anyway & notify)
+    if (!opts?.skipCheck) {
+      const miss = missingFromForm(selected.activities as any, actualsData as any, actualBudgets);
+      if (miss.length) { setMissingPopup(miss); return; }
+    }
     setActualsLoading(true);
     try {
       const payload = selected.activities.map((a) => {
@@ -418,6 +431,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
           mediaFileName: d?.mediaFileName ?? null,
           mediaFileType: d?.mediaFileType ?? null,
           dailyData: d?.dailyEntries?.length ? JSON.stringify(d.dailyEntries) : null,
+          actualBudget: budgetPayload(actualBudgets[a.id]),   // [BTL-2026-12-12]
         };
       });
       const resp = await fetch(`${API_BASE}/api/proposals/${selected.id}/actuals`, {
@@ -548,6 +562,11 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
         <KpiCard label="🎯 Retail Target" value={String(stats.retail)} color="#7c3aed" />
         <KpiCard label="₹ Approved Budget" value={inrCompact(stats.budget)} color="#0369a1" />
       </div>
+      {/* [BTL-2026-12-12] status tracker (same statuses as Admin) + missing-details popup */}
+      <RoleStatusBoard stage={stage} onStage={setStage}
+        proposals={proposals.filter((p) => (monthFilter === "All" || p.month === monthFilter) && (yearFilter === "All" || String((p as any).year) === yearFilter))}/>
+      {missingPopup && <MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={() => setMissingPopup(null)}
+        onSave={async () => { await saveActuals({ skipCheck: true }); setMissingPopup(null); }}/>}
 
       <div className="dash-section">
         <div className="dash-section-head">
@@ -767,6 +786,8 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                             onChange={(e) => { const v = e.target.value; if (outOfRange(v)) { showToast(`Actual dates must be within ${range.label}.`, false); return; } if (v && d.actualStartDate && v < d.actualStartDate) { showToast("Actual End cannot be before Actual Start.", false); return; } setActualField(a.id, "actualEndDate", v); rebuildDailyEntries(a.id, d.actualStartDate, v); }}
                             style={{ border: `1px solid ${outOfRange(d.actualEndDate) ? "#dc2626" : "#bbf7d0"}`, borderRadius: 6, padding: "6px 9px", fontSize: 12, outline: "none", background: "#fff" }} />
                         </div>
+                        <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget || 0) + (a.additionalBudget || 0)}
+                          onChange={(v) => setActualBudgets((prev) => ({ ...prev, [a.id]: v }))}/>
                         <div style={{ fontSize: 10, color: "#6b7280", alignSelf: "center", lineHeight: 1.4 }}>Allowed:<br /><strong style={{ color: "#166534" }}>{range.label}</strong></div>
                         {(a.actualStartDate || a.actualEndDate) && <div style={{ fontSize: 11, color: "#166534", fontWeight: 600 }}>✓ {fmtDate(a.actualStartDate)} → {fmtDate(a.actualEndDate)}</div>}
                         {/* [BTL-2026-12-10] post-activity approval status (RSM decision) */}
@@ -793,7 +814,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                             <span style={{ fontSize: 9, opacity: 0.7 }}>{openActualsPanel[a.id] === "history" ? "▲" : "▼"}</span>
                           </button>
                           <div style={{ width: "1px", height: 24, background: "#d1d5db", margin: "0 2px" }} />
-                          <button onClick={saveActuals} disabled={actualsLoading} style={{ background: "#16a34a", color: "#fff", border: "none", padding: "5px 16px", borderRadius: 7, fontWeight: 700, fontSize: 12, cursor: actualsLoading ? "not-allowed" : "pointer", opacity: actualsLoading ? 0.7 : 1, whiteSpace: "nowrap" }}>{actualsLoading ? "Saving…" : "💾 Save"}</button>
+                          <button onClick={() => saveActuals()} disabled={actualsLoading} style={{ background: "#16a34a", color: "#fff", border: "none", padding: "5px 16px", borderRadius: 7, fontWeight: 700, fontSize: 12, cursor: actualsLoading ? "not-allowed" : "pointer", opacity: actualsLoading ? 0.7 : 1, whiteSpace: "nowrap" }}>{actualsLoading ? "Saving…" : "💾 Save"}</button>
                           <button onClick={() => { setOpenActualsId(null); setOpenActualsPanel((prev) => ({ ...prev, [a.id]: undefined as any })); }} style={{ background: "#f1f5f9", color: "#374151", border: "1px solid #e2e8f0", padding: "5px 10px", borderRadius: 7, fontSize: 12, cursor: "pointer" }}>✕</button>
                         </div>
                       </div>

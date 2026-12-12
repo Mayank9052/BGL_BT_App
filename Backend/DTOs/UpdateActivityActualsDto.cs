@@ -8,5 +8,6 @@ public record UpdateActivityActualsDto(
     string? MediaFileName,
     string? MediaFileType,
     List<MediaFileDto>? MediaFiles,
-    string? DailyData = null  // JSON: [{date, enquiryPlanned, enquiryActual, ...}]
+    string? DailyData = null,  // JSON: [{date, enquiryPlanned, enquiryActual, ...}]
+    decimal? ActualBudget = null   // [BTL-2026-12-12] null = not sent / unchanged
 );

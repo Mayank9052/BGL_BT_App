@@ -35,5 +35,8 @@ public record ActivityResponseDto(
     [property: JsonPropertyName("cnStatus")]            string?         CnStatus            = null,
     [property: JsonPropertyName("cnRsmDecidedAt")]      DateTimeOffset? CnRsmDecidedAt      = null,
     [property: JsonPropertyName("cnRsmDecidedByEmail")] string?         CnRsmDecidedByEmail = null,
-    [property: JsonPropertyName("cnRsmDecisionNote")]   string?         CnRsmDecisionNote   = null
+    [property: JsonPropertyName("cnRsmDecisionNote")]   string?         CnRsmDecisionNote   = null,
+    // [BTL-2026-12-12]
+    [property: JsonPropertyName("actualBudget")]        decimal?        ActualBudget        = null,
+    [property: JsonPropertyName("cnInvoiceAmount")]     decimal?        CnInvoiceAmount     = null
 );

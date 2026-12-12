@@ -21,6 +21,7 @@ import "./ApproverDashboard.css";
 import { fetchDealerUsers } from "../services/dealerAuthService";
 import CnPanel from "../components/CnPanel";
 import { activityPaApproval, proposalPaApproval, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem } from "../components/PostActivityChecks";   // [BTL-2026-12-12]
 import { forwardNow, type ForwardSummaryMailResult } from "../services/forwardSummaryService";   // [BTL-2026-10-27e]
 import ForwardSummaryStatus from "../components/ForwardSummaryStatus";
 import MultiSelectDropdown from "../components/MultiSelectDropdown";   // [BTL-2026-10-26c]
@@ -381,6 +382,10 @@ export default function ApproverDashboard() {
   // ── State ──────────────────────────────────────────────────────────────────
   const [proposals,        setProposals]        = useState<ProposalResponse[]>([]);
   const [selected,         setSelected]         = useState<ProposalResponse|null>(null);
+  // [BTL-2026-12-12] Actual Budget inputs + missing-details popup
+  const [actualBudgets, setActualBudgets] = useState<Record<string,string>>({});
+  const [missingPopup, setMissingPopup] = useState<MissingItem[]|null>(null);
+  useEffect(()=>{ setActualBudgets(selected ? budgetsFrom(selected.activities) : {}); },[selected]);
   const [editData,         setEditData]         = useState<EditableProposal|null>(null);
   const [isEditing,        setIsEditing]        = useState(false);
   const [note,             setNote]             = useState("");
@@ -836,7 +841,7 @@ export default function ApproverDashboard() {
       i===idx?{...a,mediaFiles:a.mediaFiles.filter((m)=>m.id!==mediaId)}:a)}:d);
 
   // ── Save actuals — blocked if any actual date is outside proposal month + next month ──
-  const saveActuals=async()=>{
+  const saveActuals=async(opts?:{ skipCheck?:boolean })=>{
     if (!selected) return;
     const rng=getActualDateRange(selected.month,(selected as any).year);
     const bad=selected.activities.find((a)=>{
@@ -855,6 +860,11 @@ export default function ApproverDashboard() {
       showToast(`"${badOrder.activityType}": Actual End cannot be before Actual Start.`,false);
       return;
     }
+    // [BTL-2026-12-12] something missing → popup first (Go back / Save anyway & notify)
+    if (!opts?.skipCheck) {
+      const miss=missingFromForm(selected.activities as any, actualsData as any, actualBudgets);
+      if (miss.length) { setMissingPopup(miss); return; }
+    }
     setActualsLoading(true);
     try {
       const payload=selected.activities.map((a)=>{
@@ -867,9 +877,10 @@ export default function ApproverDashboard() {
           mediaFileName:d?.mediaFileName??null,
           mediaFileType:d?.mediaFileType??null,
           dailyData: d?.dailyEntries?.length ? JSON.stringify(d.dailyEntries) : null,
+          actualBudget: budgetPayload(actualBudgets[a.id]),   // [BTL-2026-12-12]
         };
       });
-      const updated=await updateProposalActuals(selected.id,payload,instance);
+      const updated=await updateProposalActuals(selected.id,payload as any,instance);
       setProposals((prev)=>prev.map((p)=>p.id===updated.id?updated:p));
       setSelected(updated);
       showToast("Actuals saved.",true);
@@ -2033,6 +2044,8 @@ export default function ApproverDashboard() {
                                       }}
                                       style={{ border:`1px solid ${outOfRange(d.actualEndDate)?"#dc2626":"#bbf7d0"}`,borderRadius:6,padding:"6px 9px",fontSize:12,outline:"none",background:"#fff" }}/>
                                   </div>
+                                  <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget||0)+(a.additionalBudget||0)}
+                                    onChange={(v)=>setActualBudgets((prev)=>({ ...prev, [a.id]: v }))}/>
                                   <div style={{ fontSize:10,color:"#6b7280",alignSelf:"center",lineHeight:1.4 }}>
                                     Allowed:<br/><strong style={{ color:"#166534" }}>{range.label}</strong>
                                   </div>
@@ -2073,7 +2086,7 @@ export default function ApproverDashboard() {
                                       <span style={{ fontSize:9,opacity:0.7 }}>{openActualsPanel[a.id]==="history"?"▲":"▼"}</span>
                                     </button>
                                     <div style={{ width:"1px",height:24,background:"#d1d5db",margin:"0 2px" }}/>
-                                    <button onClick={saveActuals} disabled={actualsLoading}
+                                    <button onClick={()=>saveActuals()} disabled={actualsLoading}
                                       style={{ background:"#16a34a",color:"#fff",border:"none",
                                         padding:"5px 16px",borderRadius:7,fontWeight:700,
                                         fontSize:12,cursor:actualsLoading?"not-allowed":"pointer",
@@ -2740,6 +2753,8 @@ export default function ApproverDashboard() {
         </div>
       )}
 
+      {missingPopup&&<MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={()=>setMissingPopup(null)}
+        onSave={async()=>{ await saveActuals({ skipCheck:true }); setMissingPopup(null); }}/>}
       {toast&&(<div className={`ap-toast ${toast.ok?"ap-toast-ok":"ap-toast-err"}`}>{toast.ok?"✓":"✕"}&nbsp;{toast.msg}</div>)}
     </div>
   );

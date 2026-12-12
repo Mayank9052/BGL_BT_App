@@ -513,8 +513,10 @@ public class CnEmailService
         // [BTL-2026-12-08] no "Pending invoice": invoice amount when uploaded, else the approved
         // BGauss amount; CPL / CAC worked out from that amount and the actual leads / retail.
         var hasInv       = includeActualBudget && r.ActualBudget.HasValue;
-        var amt          = hasInv ? r.ActualBudget!.Value : r.ApprovedBudget;
-        var budgetActual = hasInv ? Rs(amt) : $"{Rs(amt)} (as approved · invoice pending)";
+        // [BTL-2026-12-12] no invoice yet → the Actual Budget entered in post-activity, else approved
+        var entered      = !hasInv && r.EnteredActualBudget is > 0 ? r.EnteredActualBudget : null;
+        var amt          = hasInv ? r.ActualBudget!.Value : entered ?? r.ApprovedBudget;
+        var budgetActual = hasInv ? Rs(amt) : entered.HasValue ? $"{Rs(amt)} (actual entered · invoice pending)" : $"{Rs(amt)} (as approved · invoice pending)";
         var cplActual    = r.ActualLeads  > 0 ? Rs(Math.Round(amt / r.ActualLeads,  0, MidpointRounding.AwayFromZero)) : "—";
         var cacActual    = r.ActualRetail > 0 ? Rs(Math.Round(amt / r.ActualRetail, 0, MidpointRounding.AwayFromZero)) : "—";
         var budgetAch    = includeActualBudget && r.ActualBudget.HasValue && r.ApprovedBudget > 0

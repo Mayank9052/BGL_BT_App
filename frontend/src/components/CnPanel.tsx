@@ -146,13 +146,15 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
             {(() => {
               // [BTL-2026-12-08] Actual amount = BGauss invoice amount; until it is uploaded, the
               // approved BGauss amount. CPL = amount ÷ actual leads · CAC = amount ÷ actual retail.
+              // [BTL-2026-12-12] no invoice yet → the Actual Budget entered in post-activity, else approved
               const hasInv = r.actualBudget != null;
-              const amt    = hasInv ? r.actualBudget! : r.approvedBudget;
+              const entered = !hasInv && (r.enteredActualBudget ?? 0) > 0 ? r.enteredActualBudget! : null;
+              const amt    = hasInv ? r.actualBudget! : entered ?? r.approvedBudget;
               const cpl    = r.actualLeads  > 0 ? Math.round(amt / r.actualLeads)  : null;
               const cac    = r.actualRetail > 0 ? Math.round(amt / r.actualRetail) : null;
               return (<>
                 <PvaRow label="Budget (BGauss)" a={inr(r.approvedBudget)}
-                  b={hasInv ? inr(amt) : `${inr(amt)} (as approved · invoice pending)`}
+                  b={hasInv ? inr(amt) : entered != null ? `${inr(amt)} (actual entered · invoice pending)` : `${inr(amt)} (as approved · invoice pending)`}
                   c={!hasInv || r.approvedBudget <= 0 ? "—" : pct(Math.round(amt * 1000 / r.approvedBudget) / 10)} />
                 <PvaRow label="CPL" a={inr(r.approvedCpl)} b={cpl == null ? "— (no leads yet)" : inr(cpl)} c="" />
                 <PvaRow label="CAC" a={inr(r.approvedCac)} b={cac == null ? "— (no retail yet)" : inr(cac)} c="" />

@@ -253,6 +253,87 @@ public class GraphEmailService : IEmailService
         }
     }
 
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [BTL-2026-12-12] POST-ACTIVITY SAVED WITH MISSING DETAILS
+    // To: dealer · Cc: RSM, TSM, Commando, Checker (Smtp:ApproverEmail). Sent with the app-only token
+    // from the portal mailbox, so it works for dealer logins too. Caller limits it to once a day.
+    // ═══════════════════════════════════════════════════════════════════════════
+    public async Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
+        Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName)
+    {
+        static string H(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
+        var toList = to.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var ccList = cc.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim())
+            .Where(e => !toList.Contains(e, StringComparer.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (toList.Count == 0 && ccList.Count == 0) return (false, "No recipients (dealer / team emails missing in Dealer Mapping).");
+        if (toList.Count == 0) { toList = ccList; ccList = new(); }   // no dealer email → team still gets it
+
+        var rows = new System.Text.StringBuilder();
+        foreach (var (act, miss) in items)
+            rows.Append($"""
+                <tr>
+                  <td style="padding:7px 9px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0a2540;vertical-align:top;">{H(act)}</td>
+                  <td style="padding:7px 9px;border-bottom:1px solid #e2e8f0;color:#991b1b;">{string.Join("<br/>", miss.Select(m => "✕ " + H(m)))}</td>
+                </tr>
+                """);
+        var link = $"{_settings.PortalBaseUrl.TrimEnd('/')}/";
+        var subject = BuildSubjectWithActivities("Post-Activity: details missing", p);
+        var body = Shell("#b45309", "Post-Activity — details missing", H(p.TokenNumber),
+            $"""
+            <p style="margin:0 0 12px;font-size:13px;">Dear {H(p.DealerName)},<br/>
+              The post-activity for <strong>{H(p.Month)} {H(p.Year)}</strong> was saved on the BTL portal by
+              <strong>{H(actorName)}</strong>, but the details below are still missing. Please complete them
+              on the portal so the activity can be approved and the credit note processed.</p>
+            {BuildProposalInfoTable(p)}
+            <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:10px;font-size:12px;">
+              <tr><th style="padding:7px 9px;background:#0a2540;color:#fff;text-align:left;font-size:11px;">Activity</th>
+                  <th style="padding:7px 9px;background:#0a2540;color:#fff;text-align:left;font-size:11px;">Missing</th></tr>
+              {rows}
+            </table>
+            {LinkBtn(link, "Complete on BTL Portal", "#b45309")}
+            <p style="margin:8px 0 0;font-size:12px;color:#6b7280;">— BGauss BTL · BGauss Auto Pvt. Ltd.</p>
+            """);
+
+        try
+        {
+            var sender = _config["Smtp:DigestSenderMailbox"];
+            if (string.IsNullOrWhiteSpace(sender)) sender = _settings.ApproverEmail;
+            var appToken = await _appToken.GetAppOnlyTokenAsync();
+            var payload = new
+            {
+                message = new
+                {
+                    subject,
+                    body         = new { contentType = "HTML", content = body },
+                    toRecipients = toList.Select(a => new { emailAddress = new { address = a } }).ToArray(),
+                    ccRecipients = ccList.Select(a => new { emailAddress = new { address = a } }).ToArray(),
+                },
+                saveToSentItems = true,
+            };
+            using var req = new HttpRequestMessage(HttpMethod.Post,
+                $"https://graph.microsoft.com/v1.0/users/{sender.Trim()}/sendMail") { Content = JsonContent.Create(payload) };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", appToken);
+            var resp = await _http.SendAsync(req);
+            if (resp.IsSuccessStatusCode)
+            {
+                _logger.LogInformation("Missing-info mail sent for {Token} to {To} cc {Cc}", p.TokenNumber,
+                    string.Join(",", toList), string.Join(",", ccList));
+                return (true, null);
+            }
+            var err = await resp.Content.ReadAsStringAsync();
+            _logger.LogError("Missing-info sendMail failed for {Token}: {Status} {Err}", p.TokenNumber, resp.StatusCode, err);
+            return (false, $"Graph {resp.StatusCode}: {err}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Missing-info mail failed for {Token}", p.TokenNumber);
+            return (false, ex.Message);
+        }
+    }
+
     private string BuildPostActivitySubmittedBody(Proposal p, string actorEmail, string actorName)
     {
         static string H(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");

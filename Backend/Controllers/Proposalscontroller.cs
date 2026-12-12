@@ -1,6 +1,7 @@
 ﻿using System.Security.Claims;
 using BGL_BT_App.Backend.Data;
 using BGL_BT_App.Backend.DTOs;
+using BGL_BT_App.Backend.Helpers;   // [BTL-2026-12-12] CnReportBuilder for the missing-details check
 using BGL_BT_App.Backend.Models;
 using BGL_BT_App.Backend.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -739,6 +740,13 @@ public class ProposalsController : ControllerBase
             if (dto.MediaFileUrl  != null) activity.MediaFileUrl  = dto.MediaFileUrl;
             if (dto.MediaFileName != null) activity.MediaFileName = dto.MediaFileName;
             if (dto.MediaFileType != null) activity.MediaFileType = dto.MediaFileType;
+            // [BTL-2026-12-12] actual expense; 0 clears it
+            if (dto.ActualBudget.HasValue)
+            {
+                if (dto.ActualBudget.Value < 0)
+                    return BadRequest(new { message = $"\"{activity.ActivityType}\": Actual Budget cannot be negative." });
+                activity.ActualBudget = dto.ActualBudget.Value == 0 ? null : Math.Round(dto.ActualBudget.Value, 2);
+            }
             if (dto.DailyData     != null)
             {
                 // [BTL-2026-12-10] never lose saved days: merge by date instead of replacing.
@@ -760,6 +768,9 @@ public class ProposalsController : ControllerBase
         }
 
         await _db.SaveChangesAsync();
+
+        // [BTL-2026-12-12] Saved with missing details → mail dealer + RSM/TSM/Commando + Checker (max once a day)
+        await QueueMissingInfoMailAsync(proposal, caller);
 
         // [BTL-2026-12-02] Post-activity just became complete → mail Checker + ApproverEmail2,
         // Cc / Reply-To the login user who submitted it. Background: a mail failure never blocks the save.
@@ -1314,8 +1325,7 @@ public class ProposalsController : ControllerBase
         var isStaff  = new[] { "RSM", "TSM", "ZSM", "Commando" }.Contains(role, StringComparer.OrdinalIgnoreCase);
         if (!isDealer && !isStaff) return null;
 
-        if (p.Status == "Pending" && !string.IsNullOrWhiteSpace(p.CheckedByEmail))
-            return Conflict(new { message = "This proposal is already forwarded to the Final Approver and can no longer be edited. Contact the Checker." });
+        // [BTL-2026-12-12] makers may edit until the FINAL decision (also after it is forwarded)
         if (p.Status is not ("Pending" or "NeedsRevision"))
             return Conflict(new { message = $"This proposal is {p.Status} and cannot be edited." });
 
@@ -1406,6 +1416,73 @@ public class ProposalsController : ControllerBase
                 if (maxD is null || dd > maxD) maxD = dd;
             }
         return (new System.Text.Json.Nodes.JsonArray(rows.ToArray()).ToJsonString(), kept, minD, maxD);
+    }
+
+    // [BTL-2026-12-12] What is missing in an activity's post-activity. null = post-activity not started
+    // (no dates, no uploads, no figures, no budget) → not nagged. Same rules as PostActivityChecks.tsx.
+    internal static List<string>? PostActivityMissing(ProposalActivity a)
+    {
+        var r = CnReportBuilder.Build(new Proposal(), a);
+        var started = a.ActualStartDate.HasValue || a.ActualEndDate.HasValue || r.PhotoCount > 0
+                   || r.VendorInvoiceCount > 0 || HasDailyFigures(a.DailyData) || a.ActualBudget is > 0;
+        if (!started) return null;
+        var m = new List<string>();
+        if (!a.ActualStartDate.HasValue || !a.ActualEndDate.HasValue) m.Add("Actual start / end date");
+        if (r.PhotoCount == 0)         m.Add("Activity photos");
+        if (r.VendorInvoiceCount == 0) m.Add("Vendor invoice");
+        if (r.ActualLeads == 0)        m.Add("Leads (Enquiry / In LMS)");
+        if (r.ActualRetail == 0)       m.Add("Retail");
+        if (a.ActualBudget is not > 0) m.Add("Actual budget (expense incurred)");
+        return m;
+    }
+
+    private async Task QueueMissingInfoMailAsync(Proposal proposal, Models.User? caller)
+    {
+        try
+        {
+            var tz = TimeZoneInfo.FindSystemTimeZoneById(OperatingSystem.IsWindows() ? "India Standard Time" : "Asia/Kolkata");
+            var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz).Date);
+            var items = new List<(string Activity, IReadOnlyList<string> Missing)>();
+            var toStamp = new List<ProposalActivity>();
+            foreach (var a in proposal.Activities)
+            {
+                var miss = PostActivityMissing(a);
+                if (miss is null || miss.Count == 0) continue;
+                items.Add((a.ActivityType, miss));
+                var last = a.MissingInfoMailAt.HasValue
+                    ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(a.MissingInfoMailAt.Value, tz).Date) : (DateOnly?)null;
+                if (last != today) toStamp.Add(a);
+            }
+            if (items.Count == 0 || toStamp.Count == 0) return;   // nothing missing, or already mailed today
+
+            var map = await DealerNameMatcher.FindMappingAsync(_db, proposal.DealerName);
+            var to  = CnEmailService.Split(proposal.DealerEmail, map?.DealerEmail);
+            var cc  = CnEmailService.Split(map?.RsmEmail, map?.TsmEmail, map?.CommandoEmail, _config["Smtp:ApproverEmail"]);
+            var actorName = !string.IsNullOrWhiteSpace(caller?.DisplayName) ? caller!.DisplayName
+                          : User.FindFirstValue("name") ?? CurrentUserEmail();
+
+            foreach (var a in toStamp) a.MissingInfoMailAt = DateTimeOffset.UtcNow;   // stamp first: no double mails
+            await _db.SaveChangesAsync();
+
+            var proposalId = proposal.Id;
+            _ = Task.Run(async () =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var log = scope.ServiceProvider.GetRequiredService<ILogger<ProposalsController>>();
+                try
+                {
+                    var db   = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var mail = scope.ServiceProvider.GetRequiredService<IEmailService>();
+                    var p = await db.Proposals.AsNoTracking().Include(x => x.Activities).ThenInclude(x => x.MediaFiles)
+                        .FirstOrDefaultAsync(x => x.Id == proposalId);
+                    if (p is null) return;
+                    var (sent, err) = await mail.SendPostActivityMissingInfoMailAsync(p, items, to, cc, actorName);
+                    if (!sent) log.LogWarning("Missing-info mail not sent for {Token}: {Err}", p.TokenNumber, err);
+                }
+                catch (Exception ex) { log.LogWarning(ex, "Missing-info mail failed for {Id}", proposalId); }
+            });
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Missing-info check failed for {Token}", proposal.TokenNumber); }
     }
 
     private static bool HasDailyFigures(string? json)
@@ -1582,7 +1659,8 @@ public class ProposalsController : ControllerBase
                 m.CapturedAt, m.Latitude, m.Longitude, m.LocationAccuracyMeters)).ToList(),
             a.DailyData,
             a.CnStatus.ToString(),                 // [BTL-2026-12-10] post-activity approval status
-            a.CnRsmDecidedAt, a.CnRsmDecidedByEmail, a.CnRsmDecisionNote
+            a.CnRsmDecidedAt, a.CnRsmDecidedByEmail, a.CnRsmDecisionNote,
+            a.ActualBudget, a.CnInvoiceAmount      // [BTL-2026-12-12]
         )).ToList()
     );
 }

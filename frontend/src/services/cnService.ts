@@ -21,6 +21,7 @@ export interface CnReportRow {
   leadsSource: string; retailSource: string;
   photoCount: number; vendorInvoiceCount: number; hasFinalInvoice: boolean;
   cnStatus: CnStatus; cnNumber: string | null;
+  enteredActualBudget?: number | null;   // [BTL-2026-12-12] post-activity "Actual Budget"
 }
 
 export interface CnActivityState {

@@ -12,6 +12,8 @@ import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL
 import "./DealerDashboard.css";
 import CnPanel from "../components/CnPanel";
 import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
+import RoleStatusBoard, { stageMatch, type Stage } from "../components/RoleStatusBoard";   // [BTL-2026-12-12]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem } from "../components/PostActivityChecks";
 import DailyHistoryPanel, {
   LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
 } from "../components/DailyHistoryPanel";
@@ -225,6 +227,10 @@ export default function DealerDashboard() {
 
   // ── Filters ───────────────────────────────────────────────────────────────
   const [activeFilter, setActiveFilter] = useState<ActiveFilter>("All");
+  // [BTL-2026-12-12] status-tracker filter · Actual Budget inputs · missing-details popup
+  const [stage, setStage] = useState<Stage>("");
+  const [actualBudgets, setActualBudgets] = useState<Record<string, string>>({});
+  const [missingPopup, setMissingPopup] = useState<MissingItem[] | null>(null);
   const [monthFilter,  setMonthFilter]  = useState("All");
   const [yearFilter,   setYearFilter]   = useState("All");
   const [dealerFilter, setDealerFilter] = useState("All");
@@ -296,16 +302,17 @@ export default function DealerDashboard() {
   const editPath = (id: string) => isStaff ? `/staff-proposal?edit=${id}` : `/dealer-proposal?edit=${id}`;
   // Maker may edit while Pending and NOT yet forwarded to the Final Approver, or when sent back.
   const canEdit = (p: ProposalResponse) =>
-    p.status === "NeedsRevision" || (p.status === "Pending" && !p.checkedByEmail);
+    p.status === "NeedsRevision" || p.status === "Pending";   // [BTL-2026-12-12] until the final decision
   const newPath  = isStaff ? "/rsm-form" : "/dealer-proposal";
 
   const baseFiltered = useMemo(() => proposals.filter(p => {
     if (activeFilter !== "All" && p.status !== activeFilter) return false;
+    if (stage && !stageMatch(p, stage)) return false;   // [BTL-2026-12-12]
     if (monthFilter  !== "All" && p.month  !== monthFilter)  return false;
     if (yearFilter   !== "All" && (p as any).year !== yearFilter) return false;
     if (dealerFilter !== "All" && normName(p.dealerName) !== normName(dealerFilter)) return false;
     return true;
-  }), [proposals, activeFilter, monthFilter, yearFilter, dealerFilter]);
+  }), [proposals, activeFilter, stage, monthFilter, yearFilter, dealerFilter]);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -316,7 +323,7 @@ export default function DealerDashboard() {
   }, [baseFiltered, search]);
 
   const hasFilter = activeFilter !== "All" || monthFilter !== "All" || yearFilter !== "All" || dealerFilter !== "All";
-  const clearAll = () => { setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setDealerFilter("All"); setSearch(""); };
+  const clearAll = () => { setStage(""); setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setDealerFilter("All"); setSearch(""); };
 
   // ── [BTL-2026-11-02] sorting + pagination — default order: newest first; click a header ▲ → ▼ → off ──
   const propGetters = useMemo(() => ({
@@ -608,7 +615,8 @@ export default function DealerDashboard() {
   };
 
   // ── Save actuals (dealer JWT) — backend route is PATCH ────────────────────
-  const saveActuals = async () => {
+  useEffect(() => { setActualBudgets(selected ? budgetsFrom(selected.activities) : {}); }, [selected]);
+  const saveActuals = async (opts?: { skipCheck?: boolean }) => {
     if (!selected || actualsLoading) return;
     {
       const rng = getActualDateRange(selected.month, (selected as any).year);
@@ -623,6 +631,11 @@ export default function DealerDashboard() {
       });
       if (badOrder) { showToast(`"${badOrder.activityType}": Actual End cannot be before Actual Start.`, false); return; }
     }
+    // [BTL-2026-12-12] something missing → popup first (Go back / Save anyway & notify)
+    if (!opts?.skipCheck) {
+      const miss = missingFromForm(selected.activities as any, actualsData as any, actualBudgets);
+      if (miss.length) { setMissingPopup(miss); return; }
+    }
     setActualsLoading(true);
     try {
       const payload = selected.activities.map(a => {
@@ -635,6 +648,7 @@ export default function DealerDashboard() {
           mediaFileName:d?.mediaFileName??null,
           mediaFileType:d?.mediaFileType??null,
           dailyData:d?.dailyEntries?.length ? JSON.stringify(d.dailyEntries) : null,
+          actualBudget: budgetPayload(actualBudgets[a.id]),   // [BTL-2026-12-12]
         };
       });
       const resp = await fetch(`${API_BASE}/api/proposals/${selected.id}/actuals`, {
@@ -1014,6 +1028,11 @@ export default function DealerDashboard() {
         <KpiCard label="🎯 Retail Target" value={String(stats.retail)} color="#7c3aed" hint="Total retail target across all proposals"/>
         <KpiCard label="₹ Total Budget"  value={inrCompact(stats.budget)} color="#0369a1" hint="Total budget across all proposals"/>
       </div>
+      {/* [BTL-2026-12-12] status tracker (same statuses as Admin) + missing-details popup */}
+      <RoleStatusBoard stage={stage} onStage={setStage}
+        proposals={proposals.filter((p) => (monthFilter === "All" || p.month === monthFilter) && (yearFilter === "All" || String((p as any).year) === yearFilter))}/>
+      {missingPopup && <MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={() => setMissingPopup(null)}
+        onSave={async () => { await saveActuals({ skipCheck: true }); setMissingPopup(null); }}/>}
 
       {/* ── Proposals Table ──────────────────────────────────────────────────── */}
       <div className="dash-section">
@@ -1315,6 +1334,8 @@ export default function DealerDashboard() {
                             onChange={(e)=>{ const v=e.target.value; if (outOfRange(v)) { showToast(`Actual dates must be within ${range.label}.`,false); return; } if (v&&d.actualStartDate&&v<d.actualStartDate) { showToast("Actual End cannot be before Actual Start.",false); return; } setActualField(a.id,"actualEndDate",v); rebuildDailyEntries(a.id,d.actualStartDate,v); }}
                             style={{ border:`1px solid ${outOfRange(d.actualEndDate)?"#dc2626":"#bbf7d0"}`,borderRadius:6,padding:"6px 9px",fontSize:12,outline:"none",background:"#fff" }}/>
                         </div>
+                        <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget || 0) + (a.additionalBudget || 0)}
+                          onChange={(v) => setActualBudgets((prev) => ({ ...prev, [a.id]: v }))}/>
                         <div style={{ fontSize:10,color:"#6b7280",alignSelf:"center",lineHeight:1.4 }}>Allowed:<br/><strong style={{ color:"#166534" }}>{range.label}</strong></div>
                         {(a.actualStartDate||a.actualEndDate)&&(
                           <div style={{ fontSize:11,color:"#166534",fontWeight:600 }}>✓ {fmtDate(a.actualStartDate)} → {fmtDate(a.actualEndDate)}</div>
@@ -1360,7 +1381,7 @@ export default function DealerDashboard() {
                             <span style={{ fontSize:9,opacity:0.7 }}>{openActualsPanel[a.id]==="history"?"▲":"▼"}</span>
                           </button>
                           <div style={{ width:"1px",height:24,background:"#d1d5db",margin:"0 2px" }}/>
-                          <button onClick={saveActuals} disabled={actualsLoading}
+                          <button onClick={() => saveActuals()} disabled={actualsLoading}
                             style={{ background:"#16a34a",color:"#fff",border:"none",
                               padding:"5px 16px",borderRadius:7,fontWeight:700,
                               fontSize:12,cursor:actualsLoading?"not-allowed":"pointer",
