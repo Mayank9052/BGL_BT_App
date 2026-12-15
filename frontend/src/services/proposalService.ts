@@ -585,3 +585,22 @@ export async function sendForwardSummary(
   }
   return res.json();
 }
+// [BTL-2026-12-15] post-activity forfeit / undo
+async function forfeitCall(method: "POST" | "DELETE", id: string, activityId: string, instance: IPublicClientApplication, body?: unknown): Promise<ProposalResponse> {
+  const token = await getAccessToken(instance);
+  const res = await fetch(`${API_BASE_URL}/api/proposals/${id}/activities/${activityId}/forfeit`, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    let msg = t; try { msg = JSON.parse(t)?.message || t; } catch { /* plain text */ }
+    throw new Error(msg || `Request failed (${res.status})`);
+  }
+  return res.json();
+}
+export const forfeitActivity = (id: string, activityId: string, reason: string, instance: IPublicClientApplication) =>
+  forfeitCall("POST", id, activityId, instance, { reason });
+export const undoForfeitActivity = (id: string, activityId: string, instance: IPublicClientApplication) =>
+  forfeitCall("DELETE", id, activityId, instance);

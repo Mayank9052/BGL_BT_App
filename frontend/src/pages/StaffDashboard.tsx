@@ -19,7 +19,7 @@ import type { ProposalResponse } from "../services/proposalService";
 import CnPanel from "../components/CnPanel";
 import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
 import RoleStatusBoard, { stageMatch, type Stage } from "../components/RoleStatusBoard";   // [BTL-2026-12-12]
-import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem } from "../components/PostActivityChecks";
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem, ForfeitControl, readApiError } from "../components/PostActivityChecks";   // [BTL-2026-12-15] forfeit
 import { fetchCnReport, type CnReportRow } from "../services/cnService";
 import DailyHistoryPanel, {
   LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
@@ -563,8 +563,10 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
         <KpiCard label="₹ Approved Budget" value={inrCompact(stats.budget)} color="#0369a1" />
       </div>
       {/* [BTL-2026-12-12] status tracker (same statuses as Admin) + missing-details popup */}
-      <RoleStatusBoard stage={stage} onStage={setStage}
-        proposals={proposals.filter((p) => (monthFilter === "All" || p.month === monthFilter) && (yearFilter === "All" || String((p as any).year) === yearFilter))}/>
+      {/* [BTL-2026-12-15] counts across ALL months (post-activity of last month is done this month);
+          clicking a card shows that list for all months */}
+      <RoleStatusBoard stage={stage} proposals={proposals}
+        onStage={(s) => { setStage(s); if (s) { setMonthFilter("All"); setYearFilter("All"); } }}/>
       {missingPopup && <MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={() => setMissingPopup(null)}
         onSave={async () => { await saveActuals({ skipCheck: true }); setMissingPopup(null); }}/>}
 
@@ -786,6 +788,17 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                             onChange={(e) => { const v = e.target.value; if (outOfRange(v)) { showToast(`Actual dates must be within ${range.label}.`, false); return; } if (v && d.actualStartDate && v < d.actualStartDate) { showToast("Actual End cannot be before Actual Start.", false); return; } setActualField(a.id, "actualEndDate", v); rebuildDailyEntries(a.id, d.actualStartDate, v); }}
                             style={{ border: `1px solid ${outOfRange(d.actualEndDate) ? "#dc2626" : "#bbf7d0"}`, borderRadius: 6, padding: "6px 9px", fontSize: 12, outline: "none", background: "#fff" }} />
                         </div>
+                        {/* [BTL-2026-12-15] Forfeit (dealer / team); undo is Admin-only on the Approver page */}
+                        <ForfeitControl activity={a}
+                          onForfeit={async (reason) => {
+                            const r = await fetch(`${API_BASE}/api/proposals/${selected!.id}/activities/${a.id}/forfeit`, {
+                              method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${staffJwt()}` },
+                              body: JSON.stringify({ reason }) });
+                            if (!r.ok) throw new Error(await readApiError(r));
+                            const u: ProposalResponse = await r.json();
+                            setProposals((prev) => prev.map((p) => (p.id === u.id ? u : p))); setSelected(u);
+                            showToast(`"${a.activityType}" forfeited.`, true);
+                          }}/>
                         <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget || 0) + (a.additionalBudget || 0)}
                           onChange={(v) => setActualBudgets((prev) => ({ ...prev, [a.id]: v }))}/>
                         <div style={{ fontSize: 10, color: "#6b7280", alignSelf: "center", lineHeight: 1.4 }}>Allowed:<br /><strong style={{ color: "#166534" }}>{range.label}</strong></div>

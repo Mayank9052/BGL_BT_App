@@ -17,13 +17,21 @@ export function activityPostDone(a: any): boolean {
   } catch { return false; }
 }
 
-export type PaApproval = "Approved" | "Rejected" | "WithRsm" | "NotSent" | "NotSubmitted";
-export type PaProposalApproval = "Approved" | "Rejected" | "Pending" | "NotSubmitted";
+export type PaApproval = "Approved" | "Rejected" | "WithRsm" | "NotSent" | "NotSubmitted" | "Forfeited";
+export type PaProposalApproval = "Approved" | "Rejected" | "Pending" | "NotSubmitted" | "Forfeited";
+
+/** [BTL-2026-12-15] proposal post-activity complete: forfeited activities count as closed,
+ *  but at least one non-forfeited activity must be done. */
+export function proposalPostDone(p: any): boolean {
+  const acts: any[] = p?.activities ?? [];
+  return p?.status === "Approved" && acts.some((a) => !a.forfeited) && acts.every((a) => a.forfeited || activityPostDone(a));
+}
 
 const APPROVED_STAGES = new Set(["RsmApproved", "SentToAccounts", "CnProcessed", "CnPending", "CnCleared", "AccountsRevision"]);
 
 /** One activity. `postDone` = actual dates + non-zero daily figures (same rule as the KPI cards). */
 export function activityPaApproval(a: any, postDone: boolean): PaApproval {
+  if (a?.forfeited) return "Forfeited";   // [BTL-2026-12-15]
   const cs = String(a?.cnStatus ?? "NotStarted");
   if (APPROVED_STAGES.has(cs)) return "Approved";
   if (cs === "RsmRejected") return "Rejected";
@@ -32,7 +40,9 @@ export function activityPaApproval(a: any, postDone: boolean): PaApproval {
 }
 
 /** Whole proposal: Rejected if any activity rejected; Approved only when ALL are approved. */
-export function proposalPaApproval(list: PaApproval[]): PaProposalApproval {
+export function proposalPaApproval(all: PaApproval[]): PaProposalApproval {
+  if (all.length > 0 && all.every((x) => x === "Forfeited")) return "Forfeited";   // [BTL-2026-12-15]
+  const list = all.filter((x) => x !== "Forfeited");
   if (list.length === 0) return "NotSubmitted";
   if (list.some((x) => x === "Rejected")) return "Rejected";
   if (list.every((x) => x === "Approved")) return "Approved";
@@ -44,6 +54,7 @@ export const PA_LABEL: Record<PaApproval | PaProposalApproval, string> = {
   Approved: "Approved", Rejected: "Rejected", Pending: "Approval pending",
   WithRsm: "Approval pending · with RSM", NotSent: "Approval pending · not sent to RSM",
   NotSubmitted: "Not submitted",
+  Forfeited: "Forfeited",
 };
 const PA_STYLE: Record<PaApproval | PaProposalApproval, { bg: string; fg: string; icon: string }> = {
   Approved:     { bg: "#dcfce7", fg: "#166534", icon: "✓" },
@@ -52,6 +63,7 @@ const PA_STYLE: Record<PaApproval | PaProposalApproval, { bg: string; fg: string
   WithRsm:      { bg: "#fef3c7", fg: "#92400e", icon: "⏳" },
   NotSent:      { bg: "#ffedd5", fg: "#c2410c", icon: "⏳" },
   NotSubmitted: { bg: "#f1f5f9", fg: "#64748b", icon: "—" },
+  Forfeited:    { bg: "#e5e7eb", fg: "#374151", icon: "🚫" },
 };
 
 const fmt = (iso?: string | null) => {

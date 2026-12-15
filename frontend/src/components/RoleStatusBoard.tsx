@@ -2,13 +2,13 @@
 // "Where is everything?" board for RSM / TSM / ZSM / Commando / Dealer dashboards — the same
 // statuses the Admin / Approver pages show: approval stage, post-activity, post-activity approval
 // and missing details. Click a card to filter the proposal list below; click again to clear.
-import { activityPostDone, activityPaApproval, proposalPaApproval } from "./PostActivityApproval";
+import { activityPostDone, activityPaApproval, proposalPaApproval, proposalPostDone } from "./PostActivityApproval";
 import { missingFromActivity } from "./PostActivityChecks";
 
 export type Stage = "" | "withChecker" | "withFinal" | "postSubmitted" | "postPending"
-  | "paPending" | "paApproved" | "paRejected" | "missing";
+  | "paPending" | "paApproved" | "paRejected" | "missing" | "forfeited";
 
-const postDone = (p: any) => p.status === "Approved" && (p.activities?.length ?? 0) > 0 && p.activities.every(activityPostDone);
+const postDone = (p: any) => proposalPostDone(p);   // [BTL-2026-12-15] forfeited activities count as closed
 const pa = (p: any) => p.status !== "Approved" ? "NotSubmitted"
   : proposalPaApproval((p.activities ?? []).map((a: any) => activityPaApproval(a, activityPostDone(a))));
 const hasMissing = (p: any) => p.status === "Approved" && (p.activities ?? []).some((a: any) => (missingFromActivity(a)?.length ?? 0) > 0);
@@ -24,6 +24,7 @@ export function stageMatch(p: any, s: Stage): boolean {
     case "paApproved":    return pa(p) === "Approved";
     case "paRejected":    return pa(p) === "Rejected";
     case "missing":       return hasMissing(p);
+    case "forfeited":     return p.status === "Approved" && (p.activities ?? []).some((a: any) => a.forfeited);
   }
 }
 
@@ -42,6 +43,7 @@ export default function RoleStatusBoard({ proposals, stage, onStage }: {
     { s: "paPending",     icon: "⏳", label: "PA approval pending",     color: "#92400e", hint: "Post-activity waiting for RSM approval (or not yet sent)" },
     { s: "paApproved",    icon: "✓",  label: "PA approved",             color: "#166534", hint: "Post-activity approved by the RSM" },
     { s: "paRejected",    icon: "✕",  label: "PA rejected",             color: "#991b1b", hint: "Post-activity rejected by the RSM — see the reason on the activity" },
+    { s: "forfeited",     icon: "🚫", label: "Forfeited",               color: "#374151", hint: "Approved proposals with at least one forfeited activity" },
     { s: "missing",       icon: "⚠",  label: "Details missing",         color: "#b91c1c", hint: "Post-activity started but photos / invoice / leads / retail / dates / actual budget missing" },
   ];
   return (

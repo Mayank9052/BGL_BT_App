@@ -11,6 +11,7 @@ import {
   sendBackProposal, updateProposalActuals, uploadActivityMedia,
   getGraphTokenForBulk,
   forwardProposalToApprover, notifyDealer, addActivityMedia, deleteProposal, sendForwardSummary, // [BTL-2026-10-26]
+  forfeitActivity, undoForfeitActivity,   // [BTL-2026-12-15]
   type ActivityResponse, type ActivityMediaResponse, type ProposalResponse,
 } from "../services/proposalService";
 import {
@@ -21,7 +22,7 @@ import "./ApproverDashboard.css";
 import { fetchDealerUsers } from "../services/dealerAuthService";
 import CnPanel from "../components/CnPanel";
 import { activityPaApproval, proposalPaApproval, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
-import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem } from "../components/PostActivityChecks";   // [BTL-2026-12-12]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem, ForfeitControl } from "../components/PostActivityChecks";   // [BTL-2026-12-12]
 import { forwardNow, type ForwardSummaryMailResult } from "../services/forwardSummaryService";   // [BTL-2026-10-27e]
 import ForwardSummaryStatus from "../components/ForwardSummaryStatus";
 import MultiSelectDropdown from "../components/MultiSelectDropdown";   // [BTL-2026-10-26c]
@@ -56,12 +57,23 @@ const hasDailyFigures = (json: string | null | undefined): boolean => {
 };
 const isActivityPostDone = (a: ProposalResponse["activities"][number]) =>
   !!a.actualStartDate && !!a.actualEndDate && hasDailyFigures((a as any).dailyData);
+// [BTL-2026-12-15] forfeited activities count as closed; at least one non-forfeited activity must be done
 const isPostDone = (p: ProposalResponse) =>
-  p.status === "Approved" && (p.activities?.length ?? 0) > 0 && p.activities.every(isActivityPostDone);
+  p.status === "Approved" && (p.activities ?? []).some((a: any) => !a.forfeited) &&
+  p.activities.every((a: any) => a.forfeited || isActivityPostDone(a));
 // [BTL-2026-12-10] post-activity APPROVAL (RSM decision in the CN workflow), whole proposal
 const proposalPa = (p: ProposalResponse) => p.status !== "Approved" ? "NotSubmitted" as const
   : proposalPaApproval((p.activities ?? []).map((a) => activityPaApproval(a, isActivityPostDone(a))));
-const PA_OPTIONS = [PA_LABEL.Approved, PA_LABEL.Pending, PA_LABEL.Rejected, PA_LABEL.NotSubmitted];
+// [BTL-2026-12-15] Year of a proposal: saved Year, else from the token (BG-YYYYMM-…), else the submit date.
+// Some old proposals have an empty Year (e.g. BG-202610-6336) and vanished under every Year filter.
+const propYear = (p: ProposalResponse): string => {
+  const y = String((p as any).year ?? "").trim();
+  if (y) return y;
+  const m = /^BG-(\d{4})\d{2}-/i.exec(p.tokenNumber ?? "");
+  if (m) return m[1];
+  return p.createdAt ? String(new Date(p.createdAt).getFullYear()) : "";
+};
+const PA_OPTIONS = [PA_LABEL.Approved, PA_LABEL.Pending, PA_LABEL.Rejected, PA_LABEL.NotSubmitted, PA_LABEL.Forfeited];
 const num     = (v: string | number) => { const n = parseFloat(String(v)); return Number.isFinite(n) ? n : 0; };
 const fmtDate = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -407,6 +419,9 @@ export default function ApproverDashboard() {
   const [postSel, setPostSel] = useState<"" | "Submitted" | "Pending">("");
   // [BTL-2026-12-10] post-activity approval filter (Approved / Approval pending / Rejected / Not submitted)
   const [paSel, setPaSel] = useState<string[]>([]);
+  // [BTL-2026-12-15] per-column search (row under the table header)
+  const [colQ, setColQ] = useState<Record<string, string>>({});
+  const colQActive = Object.values(colQ).some((v) => v.trim() !== "");
   const setFilterStatus = (s: string) => { setPostSel(""); setPaSel([]); setStatusSel(s === "All" ? [] : [s]); };
   const showPost = (v: "Submitted" | "Pending") => {
     setPaSel([]);
@@ -503,6 +518,15 @@ export default function ApproverDashboard() {
   },[selected]);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    // [BTL-2026-12-15] links from the Dashboard: ?open=<proposal id or token> opens it, ?search=<text> searches all months
+    const openParam = params.get("open"), searchParam = params.get("search");
+    if ((openParam || searchParam) && proposals.length > 0) {
+      if (searchParam) setSearch(searchParam);
+      const hit = openParam ? proposals.find((p) => p.id === openParam || p.tokenNumber === openParam) : undefined;
+      if (hit) { setSearch(hit.tokenNumber ?? ""); openModal(hit); }
+      window.history.replaceState({}, "", window.location.pathname);
+      return;
+    }
     const highlightParam = params.get("highlight");
     if (highlightParam && proposals.length > 0) {
       const ids = highlightParam.split(",").filter(Boolean);
@@ -517,16 +541,19 @@ export default function ApproverDashboard() {
 
   // ── Computed ───────────────────────────────────────────────────────────────
   const months   = useMemo(()=>{ const s=new Set(proposals.map(p=>p.month).filter(Boolean)); s.add(MONTHS[new Date().getMonth()]); return MONTHS.filter(m=>s.has(m)); },[proposals]);
-  const years    = useMemo(()=>Array.from(new Set([...proposals.map(p=>String((p as any).year ?? "")).filter(Boolean), String(CURRENT_YEAR)])).sort(),[proposals]);
+  const years    = useMemo(()=>Array.from(new Set([...proposals.map(propYear).filter(Boolean), String(CURRENT_YEAR)])).sort(),[proposals]);
   const statesList = useMemo(
     () => ["All", ...Array.from(new Set(proposals.map((p) => p.state).filter(Boolean))).sort()],
     [proposals]
   );
   // [BTL-2026-12-02] every filter EXCEPT Status — the KPI cards count from this, so they
   // follow Month / Year / State / Dealer Status / search / dates (each card is itself a status).
+  // [BTL-2026-12-15] typing in Search (or the Token column) searches ALL months / years —
+  // a November token used to appear only when the Month filter happened to include November.
+  const searchingAll = search.trim() !== "" || (colQ.token ?? "").trim() !== "";
   const scopeFiltered = useMemo(()=>proposals.filter((p)=>{
-    if (monthSel.length  && !monthSel.includes(p.month)) return false;
-    if (yearSel.length   && !yearSel.includes(String((p as any).year ?? ""))) return false;
+    if (!searchingAll && monthSel.length && !monthSel.includes(p.month)) return false;
+    if (!searchingAll && yearSel.length  && !yearSel.includes(propYear(p))) return false;
     if (stateSel.length  && !stateSel.includes(p.state)) return false;
     if (dealerStatusSel.length) {
       const st = isDealerInactive((p as any).dealerCode, p.dealerName) ? "Inactive" : "Active";
@@ -543,17 +570,48 @@ export default function ApproverDashboard() {
       if (submittedFrom && d < submittedFrom) return false;
       if (submittedTo   && d > submittedTo)   return false;
     }
-    if (search){ const q=search.toLowerCase();
-      return p.dealerName.toLowerCase().includes(q)||p.rsmName.toLowerCase().includes(q)||
-            p.location.toLowerCase().includes(q)||(p.tokenNumber??"").toLowerCase().includes(q); }
+    if (search.trim()){ const q=search.trim().toLowerCase();
+      return (p.dealerName??"").toLowerCase().includes(q)||(p.rsmName??"").toLowerCase().includes(q)||
+            ((p as any).tsmName??"").toLowerCase().includes(q)||
+            (p.location??"").toLowerCase().includes(q)||(p.tokenNumber??"").toLowerCase().includes(q); }
     return true;
-  }),[proposals,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo]);
+  }),[proposals,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo,searchingAll]);
   const baseFiltered = useMemo(()=>!statusSel.length ? scopeFiltered
     : scopeFiltered.filter((p)=>statusSel.includes(p.status)),[scopeFiltered,statusSel]);
-  const filtered = useMemo(() => baseFiltered
-    .filter((p) => !postSel || (p.status === "Approved" && (isPostDone(p) === (postSel === "Submitted"))))
-    .filter((p) => !paSel.length || (p.status === "Approved" && paSel.includes(PA_LABEL[proposalPa(p)]))),
-    [baseFiltered, postSel, paSel]);
+  const filtered = useMemo(() => {
+    // [BTL-2026-12-15] column search: every word typed must appear in that column's text
+    const n = (v: number | null | undefined) => v == null ? "" : `${v} ${Math.round(v).toLocaleString("en-IN")}`;
+    const d = (iso?: string | null) => {
+      if (!iso) return ""; const x = new Date(iso); if (isNaN(x.getTime())) return iso;
+      const dd = String(x.getDate()).padStart(2, "0"), mm = String(x.getMonth() + 1).padStart(2, "0");
+      return `${x.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })} ${dd}.${mm}.${x.getFullYear()} ${iso.slice(0, 10)}`;
+    };
+    const colText: Record<string, (p: ProposalResponse) => string> = {
+      token:      (p) => p.tokenNumber ?? "",
+      submitted:  (p) => `${d(p.createdAt)} ${p.submittedByDisplayName ?? ""} ${p.submittedBy ?? ""}`,
+      vendor:     (p) => `${p.vendorName ?? ""} ${(p.activities ?? []).map((a: any) => a.vendorName ?? "").join(" ")}`,
+      rsm:        (p) => `${p.rsmName ?? ""} ${p.tsmName ?? ""} ${(p as any).commandoName ?? ""}`,
+      dealer:     (p) => `${p.dealerName ?? ""} ${p.location ?? ""} ${p.state ?? ""}`,
+      month:      (p) => p.month ?? "",
+      year:       (p) => String((p as any).year ?? ""),
+      activities: (p) => (p.activities ?? []).map((a) => `${a.activityType} ${a.category ?? ""}`).join(" "),
+      budget:     (p) => n(p.totalBudget),
+      lead:       (p) => n(p.totalLeadTarget),
+      retail:     (p) => n(p.totalRetailTarget),
+      cac:        (p) => n(p.cac),
+      cpl:        (p) => n(p.cpl),
+      dealerReq:  (p) => (p as any).dealerSentBack ? `yes requested ${(p as any).dealerSendBackNote ?? ""}` : "no",
+      status:     (p) => `${p.status === "NeedsRevision" ? "Needs revision" : p.status} ${p.checkedByEmail ? "forwarded" : ""}`,
+      paApproval: (p) => p.status === "Approved" ? PA_LABEL[proposalPa(p)] : "",
+    };
+    const terms = Object.entries(colQ)
+      .map(([k, v]) => [k, v.trim().toLowerCase().split(/\s+/).filter(Boolean)] as const)
+      .filter(([k, t]) => t.length > 0 && colText[k]);
+    return baseFiltered
+      .filter((p) => !postSel || (p.status === "Approved" && (isPostDone(p) === (postSel === "Submitted"))))
+      .filter((p) => !paSel.length || (p.status === "Approved" && paSel.includes(PA_LABEL[proposalPa(p)])))
+      .filter((p) => terms.every(([k, t]) => { const s = colText[k](p).toLowerCase(); return t.every((w) => s.includes(w)); }));
+  }, [baseFiltered, postSel, paSel, colQ]);
   // [BTL-2026-12-02] state-wise + dealer-wise post-activity breakdown (follows the filters above)
   const postBreakdown = useMemo(() => {
     const approved = baseFiltered.filter((p) => p.status === "Approved");
@@ -592,7 +650,7 @@ export default function ApproverDashboard() {
   // Pending proposals hidden only by the Month / Year selection (shown as a hint)
   const pendingOutsidePeriod = useMemo(() => proposals.filter((p) => p.status === "Pending" && (
     (monthSel.length > 0 && !monthSel.includes(p.month)) ||
-    (yearSel.length  > 0 && !yearSel.includes(String((p as any).year ?? ""))))).length,
+    (yearSel.length  > 0 && !yearSel.includes(propYear(p))))).length,
     [proposals, monthSel, yearSel]);
   const pendingFiltered = useMemo(()=>filtered.filter((p)=>p.status==="Pending"),[filtered]);
   // Approved AND not yet notified — the only rows the Checker can bulk-notify
@@ -630,9 +688,12 @@ export default function ApproverDashboard() {
     const firstDay  = new Date(year, monthIdx, 1);
     const lastDay   = new Date(year, monthIdx + 1, 0);
     const todayDate = new Date();
-    const minDate   = firstDay > todayDate ? firstDay : todayDate;
+    // [BTL-2026-12-15] Admin may correct past-month proposals → whole month allowed
+    // [BTL-2026-12-15] Admin / Checker / Manager editing a past-month proposal (e.g. budget add-on on a
+    // November proposal in December): whole month allowed — before, Save failed with "dates must fall within…"
+    const minDate   = isAdmin || firstDay > todayDate ? firstDay : todayDate;
     return { min: isoDate(minDate), max: isoDate(lastDay) };
-  }, [editData?.month, editData?.year]);
+  }, [editData?.month, editData?.year, isAdmin]);
 
   const initActuals = useCallback((p:ProposalResponse)=>{
     const init:Record<string,ActualEntry>={};
@@ -1169,7 +1230,7 @@ export default function ApproverDashboard() {
   }), []);
   const tbl = useSortPage(filtered, apGetters, {
     storageKey: "approver", pageSize: 25,
-    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter, paSel, postSel],
+    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter, paSel, postSel, colQ],
   });
   const sp = { sortKey: tbl.sortKey, sortDir: tbl.sortDir, onSort: tbl.onSort };
 
@@ -1546,7 +1607,12 @@ export default function ApproverDashboard() {
               </div>
             )}
             {/* [BTL-2026-10-26c] pending proposals outside the selected Month / Year */}
-            {pendingOutsidePeriod>0&&(monthSel.length>0||yearSel.length>0)&&(
+            {searchingAll&&(monthSel.length>0||yearSel.length>0)&&(
+              <div style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:8,padding:"8px 14px",fontSize:13,marginBottom:10 }}>
+                🔎 Searching <strong>all months and years</strong> — the Month / Year filter is ignored while a search is typed.
+              </div>
+            )}
+            {!searchingAll&&pendingOutsidePeriod>0&&(monthSel.length>0||yearSel.length>0)&&(
               <div style={{ background:"#fffbeb",border:"1px solid #fde68a",borderRadius:8,padding:"8px 14px",marginBottom:10,
                 fontSize:12,color:"#92400e",display:"flex",alignItems:"center",gap:10,flexWrap:"wrap" }}>
                 ⚠ {pendingOutsidePeriod} pending proposal{pendingOutsidePeriod!==1?"s":""} from other months / years {pendingOutsidePeriod!==1?"are":"is"} hidden by the Month / Year filter.
@@ -1626,7 +1692,24 @@ export default function ApproverDashboard() {
                   {isAdmin&&<SortTh k="dealerReq" label="Dealer Req." {...sp}/>}
                   <SortTh k="status"     label="Status"            {...sp}/>
                   <SortTh k="paApproval" label="Post-Activity"     {...sp}/>
-                </tr></thead>
+                </tr>
+                {/* [BTL-2026-12-15] column search — type in the box under any column */}
+                {(()=>{ const cs=(k:string,ph="🔍 Search")=>(
+                    <th key={k} className="ap-colsearch-cell">
+                      <input value={colQ[k]??""} placeholder={ph} onChange={(e)=>setColQ((prev)=>({ ...prev, [k]: e.target.value }))}
+                        className={colQ[k]?.trim()?"on":""} aria-label={`Search ${k}`}/>
+                    </th>);
+                  return (
+                    <tr className="ap-colsearch">
+                      {isAdmin&&<th/>}{isChecker&&<th/>}{isSuperAdmin&&<th/>}
+                      <th className="ap-colsearch-cell">{colQActive&&<button type="button" onClick={()=>setColQ({})} title="Clear column searches">✕ Clear</button>}</th>
+                      {cs("token","🔍 BG-…")}{cs("submitted","🔍 date / name")}{cs("vendor")}{isAdmin&&cs("rsm","🔍 RSM / TSM")}
+                      {cs("dealer","🔍 dealer / city")}{cs("month")}{cs("year")}{cs("activities")}
+                      {cs("budget","🔍 ₹")}{cs("lead")}{cs("retail")}{cs("cac")}{cs("cpl")}
+                      {isAdmin&&cs("dealerReq","🔍 yes/no")}{cs("status")}{cs("paApproval")}
+                    </tr>);
+                })()}
+                </thead>
                 <tbody>
                   {filtered.length===0&&(<tr><td colSpan={(isAdmin?(isChecker?18:17):13)+(isSuperAdmin?1:0)} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
                   {tbl.pageRows.map((p)=>{
@@ -1756,7 +1839,8 @@ export default function ApproverDashboard() {
               </div>
             </div>
             <div style={{ display:"flex",alignItems:"center",gap:8,flexShrink:0 }}>
-              {isAdmin&&selected.status==="Pending"&&!isEditing&&<button onClick={()=>setIsEditing(true)} style={{ background:"rgba(255,255,255,0.12)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer",fontWeight:600 }}>✏ Edit</button>}
+              {/* [BTL-2026-12-15] Admin: edit ANY proposal (any month / status) · Checker/Manager: Pending only */}
+              {((isAdmin&&selected.status==="Pending")||isSuperAdmin)&&!isEditing&&<button onClick={()=>setIsEditing(true)} style={{ background:"rgba(255,255,255,0.12)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer",fontWeight:600 }}>✏ Edit</button>}
               {isEditing&&<button onClick={()=>{ setEditData(toEditable(selected)); setIsEditing(false); }} style={{ background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.15)",color:"#94a3b8",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer" }}>✕ Cancel edit</button>}
               {isSuperAdmin&&<button onClick={()=>handleDeleteProposal(selected)} disabled={deletingId===selected.id}
                 style={{ background:"#dc2626",border:"1px solid #ef4444",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,
@@ -2044,6 +2128,12 @@ export default function ApproverDashboard() {
                                       }}
                                       style={{ border:`1px solid ${outOfRange(d.actualEndDate)?"#dc2626":"#bbf7d0"}`,borderRadius:6,padding:"6px 9px",fontSize:12,outline:"none",background:"#fff" }}/>
                                   </div>
+                                  {/* [BTL-2026-12-15] Forfeit + undo (Admin / Manager) */}
+                                  {isAdmin&&<ForfeitControl activity={a} canUndo={isAdmin}
+                                    onForfeit={async(reason)=>{ const u=await forfeitActivity(selected.id,a.id,reason,instance);
+                                      setProposals((prev)=>prev.map((p)=>p.id===u.id?u:p)); setSelected(u); showToast(`"${a.activityType}" forfeited.`,true); }}
+                                    onUndo={async()=>{ const u=await undoForfeitActivity(selected.id,a.id,instance);
+                                      setProposals((prev)=>prev.map((p)=>p.id===u.id?u:p)); setSelected(u); showToast(`Forfeit undone for "${a.activityType}".`,true); }}/>}
                                   <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget||0)+(a.additionalBudget||0)}
                                     onChange={(v)=>setActualBudgets((prev)=>({ ...prev, [a.id]: v }))}/>
                                   <div style={{ fontSize:10,color:"#6b7280",alignSelf:"center",lineHeight:1.4 }}>

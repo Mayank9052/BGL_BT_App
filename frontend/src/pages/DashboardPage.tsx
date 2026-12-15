@@ -398,6 +398,7 @@ export default function DashboardPage() {
       pending: number; approved: number; rejected: number; revision: number;
       activityNames: Set<string>;
       vendorNames: Set<string>;
+      ids: string[];   // [BTL-2026-12-15] proposals behind this row (click → open on /approver)
     }> = {};
     for (const p of searchFiltered) {
       const key = `${p.dealerName}__${p.state}`;
@@ -409,6 +410,7 @@ export default function DashboardPage() {
         pending: 0, approved: 0, rejected: 0, revision: 0,
         activityNames: new Set<string>(),
         vendorNames: new Set<string>(),
+        ids: [],
       };
       const d  = map[key];
       const ty = (p.type ?? "").toLowerCase();
@@ -417,6 +419,7 @@ export default function DashboardPage() {
       d.retailTarget += p.totalRetailTarget;
       d.leadTarget   += p.totalLeadTarget;
       d.activities   += p.activities.length;
+      d.ids.push(p.id);
       p.activities.forEach(a => { if (a.activityType) d.activityNames.add(a.activityType); });
       if (p.vendorName && p.vendorName.trim()) d.vendorNames.add(p.vendorName.trim());
       if (el.includes("not") || el.includes("non")) d.nonBudget         += p.totalBudget;
@@ -1222,7 +1225,14 @@ export default function DashboardPage() {
                           const dealerMatch = q && row.dealerName.toLowerCase().includes(q);
                           return (
                             <tr key={`${row.dealerName}__${row.state}`}
-                              className={i % 2 === 0 ? "dash-row-even" : "dash-row-odd"}>
+                              className={i % 2 === 0 ? "dash-row-even" : "dash-row-odd"}
+                              // [BTL-2026-12-15] Admin: click → open on the Approver page (1 proposal opens directly,
+                              // several → the Approver list searched for this dealer, all months)
+                              onClick={isAdmin ? () => navigate(row.ids.length === 1
+                                ? `/approver?open=${row.ids[0]}`
+                                : `/approver?search=${encodeURIComponent(row.dealerName)}`) : undefined}
+                              title={isAdmin ? (row.ids.length === 1 ? "Open this proposal" : `Show this dealer's ${row.ids.length} proposals`) : undefined}
+                              style={isAdmin ? { cursor: "pointer" } : undefined}>
                               <td className="dash-td"><span className="dash-state-tag">{row.state}</span></td>
                               <td className="dash-td">
                                 <span className={`dash-dealer-name${dealerMatch ? " dash-dealer-name--match" : ""}`}>

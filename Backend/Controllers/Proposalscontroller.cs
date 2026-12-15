@@ -329,7 +329,12 @@ public class ProposalsController : ControllerBase
             dto.CheckerRemarks.StartsWith("[Budget Addition Request from Dealer]",
                 StringComparison.OrdinalIgnoreCase);
 
-        if ((proposal.Status is "Approved" or "Rejected") && !isBudgetAdditionEdit)
+        // [BTL-2026-12-15] Admin (Users.Role = "Admin") may edit ANY proposal — any month, any status.
+        var editorEmail = CurrentUserEmail();
+        var isAdminEditor = !int.TryParse(User.FindFirstValue("sub"), out _) &&
+            await _db.Users.AsNoTracking().AnyAsync(u => u.Email == editorEmail && u.Role == "Admin");
+
+        if ((proposal.Status is "Approved" or "Rejected") && !isBudgetAdditionEdit && !isAdminEditor)
             return Conflict(new { message = $"This proposal was already {proposal.Status} and cannot be modified." });
 
         // [BTL-2026-11-30] Maker edit (Dealer / RSM / TSM / ZSM / Commando local login):
@@ -1329,6 +1334,15 @@ public class ProposalsController : ControllerBase
         if (p.Status is not ("Pending" or "NeedsRevision"))
             return Conflict(new { message = $"This proposal is {p.Status} and cannot be edited." });
 
+        return await OwnsAsync(u, p) ? null : StatusCode(403, new { message = "You can edit only proposals of your own dealer / team." });
+    }
+
+    // [BTL-2026-12-15] dealer / RSM / TSM / ZSM / Commando "owns" a proposal of their dealer / team
+    private async Task<bool> OwnsAsync(Models.User u, Proposal p)
+    {
+        var role = (u.Role ?? "").Trim();
+        var isDealer = role.Equals("Dealer", StringComparison.OrdinalIgnoreCase);
+        var isStaff  = new[] { "RSM", "TSM", "ZSM", "Commando" }.Contains(role, StringComparer.OrdinalIgnoreCase);
         var me = (u.Email ?? "").Trim();
         bool own = string.Equals(p.SubmittedBy, me, StringComparison.OrdinalIgnoreCase);
         if (!own && isDealer)
@@ -1349,14 +1363,78 @@ public class ProposalsController : ControllerBase
                 own = map is not null && DealerNameMatcher.TeamEmails(map).Contains(me, StringComparer.OrdinalIgnoreCase);
             }
         }
-        return own ? null : StatusCode(403, new { message = "You can edit only proposals of your own dealer / team." });
+        return own;
     }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [BTL-2026-12-15] POST-ACTIVITY FORFEIT
+    // POST   /api/proposals/{id}/activities/{activityId}/forfeit  { reason }  → Admin / Checker, or the
+    //        dealer / RSM / TSM / ZSM / Commando of that dealer. Approved proposals only; not after the
+    //        CN has gone to Accounts.  DELETE (undo) → Admin / Manager only.
+    // ═══════════════════════════════════════════════════════════════════════════
+    public record ForfeitDto(string? Reason);
+
+    [HttpPost("{id:guid}/activities/{activityId:guid}/forfeit")]
+    public async Task<ActionResult<ProposalResponseDto>> Forfeit(Guid id, Guid activityId, [FromBody] ForfeitDto dto)
+    {
+        var reason = (dto?.Reason ?? "").Trim();
+        if (reason.Length < 5) return BadRequest(new { message = "Please give a reason for forfeiting (at least 5 characters)." });
+        if (reason.Length > 500) reason = reason[..500];
+
+        var p = await _db.Proposals.Include(x => x.Activities).ThenInclude(a => a.MediaFiles).FirstOrDefaultAsync(x => x.Id == id);
+        if (p is null) return NotFound();
+        var a = p.Activities.FirstOrDefault(x => x.Id == activityId);
+        if (a is null) return NotFound(new { message = "Activity not found." });
+        if (p.Status != "Approved") return Conflict(new { message = "Only activities of an approved proposal can be forfeited." });
+        if (a.CnStatus is CnStatus.SentToAccounts or CnStatus.CnProcessed or CnStatus.CnPending or CnStatus.CnCleared)
+            return Conflict(new { message = "The credit note is already with Accounts — this activity can no longer be forfeited." });
+
+        var (ok, actor, _) = await ForfeitActorAsync(p);
+        if (!ok) return StatusCode(403, new { message = "You can forfeit only activities of your own dealer / team." });
+
+        a.Forfeited = true; a.ForfeitReason = reason; a.ForfeitedBy = actor; a.ForfeitedAt = DateTimeOffset.UtcNow;
+        await _db.SaveChangesAsync();
+        _logger.LogInformation("Post-activity forfeited: {Token}/{Activity} by {Actor} — {Reason}", p.TokenNumber, a.ActivityType, actor, reason);
+        return Ok(ToResponse(p));
+    }
+
+    [HttpDelete("{id:guid}/activities/{activityId:guid}/forfeit")]
+    public async Task<ActionResult<ProposalResponseDto>> UndoForfeit(Guid id, Guid activityId)
+    {
+        var p = await _db.Proposals.Include(x => x.Activities).ThenInclude(a => a.MediaFiles).FirstOrDefaultAsync(x => x.Id == id);
+        if (p is null) return NotFound();
+        var a = p.Activities.FirstOrDefault(x => x.Id == activityId);
+        if (a is null) return NotFound(new { message = "Activity not found." });
+        var (_, actor, isAdmin) = await ForfeitActorAsync(p);
+        if (!isAdmin) return StatusCode(403, new { message = "Only Admin can undo a forfeit." });
+        a.Forfeited = false; a.ForfeitReason = null; a.ForfeitedBy = null; a.ForfeitedAt = null;
+        await _db.SaveChangesAsync();
+        _logger.LogInformation("Post-activity forfeit undone: {Token}/{Activity} by {Actor}", p.TokenNumber, a.ActivityType, actor);
+        return Ok(ToResponse(p));
+    }
+
+    private async Task<(bool Ok, string Actor, bool IsAdmin)> ForfeitActorAsync(Proposal p)
+    {
+        if (int.TryParse(User.FindFirstValue("sub"), out var uid))            // dealer / staff local login
+        {
+            var u = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == uid);
+            if (u is null) return (false, "", false);
+            var name = string.IsNullOrWhiteSpace(u.DisplayName) ? u.Email : $"{u.DisplayName} ({u.Email})";
+            return (await OwnsAsync(u, p), name, false);
+        }
+        var email = CurrentUserEmail();                                        // Microsoft login
+        var me = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
+        var isAdmin = me is not null && (me.Role == "Admin" || me.Role == "Manager");
+        return (isAdmin, email, isAdmin);
+    }
+
     // [BTL-2026-12-08] Post-activity "Submitted" = approved proposal where EVERY activity has
     // Actual Start + Actual End dates AND at least one non-zero daily figure (rows of 0s don't count).
     // Same rule as the Approver page KPI cards (isPostDone in Approverdashboard.tsx).
+    // [BTL-2026-12-15] forfeited activities count as closed; at least one non-forfeited activity must be done.
     private static bool IsPostActivityDone(Proposal p) =>
-        p.Status == "Approved" && p.Activities.Count > 0 &&
-        p.Activities.All(a => a.ActualStartDate.HasValue && a.ActualEndDate.HasValue && HasDailyFigures(a.DailyData));
+        p.Status == "Approved" && p.Activities.Any(a => !a.Forfeited) &&
+        p.Activities.All(a => a.Forfeited || (a.ActualStartDate.HasValue && a.ActualEndDate.HasValue && HasDailyFigures(a.DailyData)));
 
     private static readonly HashSet<string> NotActivityData =
         new(StringComparer.OrdinalIgnoreCase) { "date", "openingStock", "closingStock", "retailMtd" };
@@ -1422,6 +1500,7 @@ public class ProposalsController : ControllerBase
     // (no dates, no uploads, no figures, no budget) → not nagged. Same rules as PostActivityChecks.tsx.
     internal static List<string>? PostActivityMissing(ProposalActivity a)
     {
+        if (a.Forfeited) return null;   // [BTL-2026-12-15] forfeited → no reminders
         var r = CnReportBuilder.Build(new Proposal(), a);
         var started = a.ActualStartDate.HasValue || a.ActualEndDate.HasValue || r.PhotoCount > 0
                    || r.VendorInvoiceCount > 0 || HasDailyFigures(a.DailyData) || a.ActualBudget is > 0;
@@ -1660,7 +1739,8 @@ public class ProposalsController : ControllerBase
             a.DailyData,
             a.CnStatus.ToString(),                 // [BTL-2026-12-10] post-activity approval status
             a.CnRsmDecidedAt, a.CnRsmDecidedByEmail, a.CnRsmDecisionNote,
-            a.ActualBudget, a.CnInvoiceAmount      // [BTL-2026-12-12]
+            a.ActualBudget, a.CnInvoiceAmount,     // [BTL-2026-12-12]
+            a.Forfeited, a.ForfeitReason, a.ForfeitedBy, a.ForfeitedAt   // [BTL-2026-12-15]
         )).ToList()
     );
 }

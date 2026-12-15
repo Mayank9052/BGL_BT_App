@@ -1,3 +1,4 @@
+import { useState } from "react";
 // src/components/PostActivityChecks.tsx                [BTL-2026-12-12]
 // • missing-details check for post-activity (same rules as ProposalsController.PostActivityMissing)
 // • popup shown before saving when something is missing
@@ -31,6 +32,7 @@ export function missingFor(x: {
 
 /** From a saved activity (API response). */
 export function missingFromActivity(a: any): string[] | null {
+  if (a?.forfeited) return null;   // [BTL-2026-12-15] forfeited → nothing to complete
   let entries: any[] = [];
   try { const j = a?.dailyData ? JSON.parse(a.dailyData) : []; if (Array.isArray(j)) entries = j; } catch { /* bad JSON */ }
   const media: any[] = a?.mediaFiles ?? [];
@@ -44,7 +46,7 @@ export function missingFromActivity(a: any): string[] | null {
 
 /** From the unsaved form state of a dashboard (dates, uploads, daily rows, budget box). */
 export function missingFromForm(
-  activities: { id: string; activityType: string; mediaFileUrl?: string | null; mediaFileType?: string | null }[],
+  activities: { id: string; activityType: string; mediaFileUrl?: string | null; mediaFileType?: string | null; forfeited?: boolean }[],
   state: Record<string, { actualStartDate?: string; actualEndDate?: string; proofMedia?: any[]; invoiceMedia?: any[];
     dailyEntries?: any[]; mediaFileUrl?: string | null; mediaFileType?: string | null } | undefined>,
   budgets: Record<string, string>,
@@ -52,7 +54,7 @@ export function missingFromForm(
   const out: MissingItem[] = [];
   for (const a of activities) {
     const d = state[a.id];
-    if (!d) continue;
+    if (!d || a.forfeited) continue;
     let photos = d.proofMedia?.length ?? 0, invoices = d.invoiceMedia?.length ?? 0;
     const legacyUrl = d.mediaFileUrl ?? a.mediaFileUrl, legacyType = d.mediaFileType ?? a.mediaFileType;
     if (legacyUrl && ![...(d.proofMedia ?? []), ...(d.invoiceMedia ?? [])].some((m: any) => m.fileUrl === legacyUrl)) {
@@ -139,5 +141,87 @@ export function MissingInfoModal({ items, saving, onBack, onSave }: {
         </div>
       </div>
     </div>
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// [BTL-2026-12-15] FORFEIT — activity not done / claim given up. Reason required.
+// Forfeit: Admin / Checker or the dealer's own team. Undo: Admin only (canUndo).
+// ═══════════════════════════════════════════════════════════════════════════
+const fmtD = (iso?: string | null) => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? "" : `${String(d.getDate()).padStart(2, "0")}.${String(d.getMonth() + 1).padStart(2, "0")}.${d.getFullYear()}`;
+};
+
+export async function readApiError(res: Response): Promise<string> {
+  const t = await res.text().catch(() => "");
+  try { const j = JSON.parse(t); return j?.message || j?.title || t || `Request failed (${res.status})`; }
+  catch { return t || `Request failed (${res.status})`; }
+}
+
+export function ForfeitControl({ activity, canUndo, onForfeit, onUndo }: {
+  activity: any; canUndo?: boolean;
+  onForfeit: (reason: string) => Promise<void>; onUndo?: () => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true); setErr(null);
+    try { await fn(); setOpen(false); setReason(""); }
+    catch (e) { setErr(e instanceof Error ? e.message : "Failed."); }
+    finally { setBusy(false); }
+  };
+
+  if (activity?.forfeited) {
+    return (
+      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", background: "#f3f4f6", border: "1px solid #d1d5db",
+        borderLeft: "4px solid #374151", borderRadius: 8, padding: "6px 10px", fontSize: 12, color: "#374151" }}>
+        <strong>🚫 Forfeited</strong>
+        <span>{activity.forfeitedBy ? `by ${activity.forfeitedBy}` : ""} {activity.forfeitedAt ? `on ${fmtD(activity.forfeitedAt)}` : ""}</span>
+        {activity.forfeitReason && <span style={{ color: "#6b7280" }}>— {activity.forfeitReason}</span>}
+        {canUndo && onUndo && (
+          <button type="button" disabled={busy} onClick={() => run(onUndo)}
+            style={{ marginLeft: "auto", height: 26, padding: "0 10px", borderRadius: 6, border: "1px solid #374151", background: "#fff", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
+            {busy ? "…" : "↺ Undo forfeit"}</button>)}
+        {err && <span style={{ color: "#b91c1c", width: "100%" }}>{err}</span>}
+      </div>
+    );
+  }
+  return (
+    <>
+      <button type="button" onClick={() => { setOpen(true); setErr(null); }}
+        title="Activity not done / claim given up — no credit note, no more reminders"
+        style={{ height: 30, padding: "0 12px", borderRadius: 7, border: "1px solid #6b7280", background: "#fff", color: "#374151", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
+        🚫 Forfeit
+      </button>
+      {open && (
+        <div role="dialog" aria-modal="true" style={{ position: "fixed", inset: 0, background: "rgba(10,37,64,.55)", zIndex: 2000, display: "flex", alignItems: "center", justifyContent: "center", padding: 16 }}>
+          <div style={{ background: "#fff", borderRadius: 14, maxWidth: 460, width: "100%", overflow: "hidden", boxShadow: "0 20px 50px rgba(0,0,0,.3)" }}>
+            <div style={{ background: "#374151", color: "#fff", padding: "12px 18px", fontWeight: 800, fontSize: 15 }}>🚫 Forfeit "{activity?.activityType}"</div>
+            <div style={{ padding: "14px 18px" }}>
+              <p style={{ margin: "0 0 8px", fontSize: 13, color: "#334155" }}>
+                The activity will be marked <strong>Forfeited</strong>: no credit note will be processed for it and no more
+                missing-details reminders are sent. Only Admin can undo this.
+              </p>
+              <label style={{ fontSize: 11, fontWeight: 700, color: "#374151" }}>Reason *</label>
+              <textarea rows={3} value={reason} onChange={(e) => setReason(e.target.value)} maxLength={500}
+                placeholder="e.g. Activity not conducted due to permission issue"
+                style={{ width: "100%", boxSizing: "border-box", border: "1px solid #cbd5e1", borderRadius: 8, padding: "8px 10px", fontSize: 13, fontFamily: "inherit", resize: "vertical" }} />
+              {err && <div style={{ color: "#b91c1c", fontSize: 12, marginTop: 6 }}>{err}</div>}
+            </div>
+            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", padding: "10px 18px", borderTop: "1px solid #e2e8f0" }}>
+              <button type="button" disabled={busy} onClick={() => setOpen(false)}
+                style={{ height: 34, padding: "0 14px", borderRadius: 8, border: "1px solid #cbd5e1", background: "#fff", fontWeight: 600, cursor: "pointer" }}>Cancel</button>
+              <button type="button" disabled={busy || reason.trim().length < 5} onClick={() => run(() => onForfeit(reason.trim()))}
+                style={{ height: 34, padding: "0 14px", borderRadius: 8, border: "none", background: reason.trim().length < 5 ? "#9ca3af" : "#374151", color: "#fff", fontWeight: 700, cursor: "pointer" }}>
+                {busy ? "Saving…" : "Forfeit activity"}</button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
   );
 }
