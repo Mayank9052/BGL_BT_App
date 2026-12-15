@@ -13,6 +13,7 @@
 import { useState, useMemo, useEffect, useCallback, type CSSProperties } from "react";
 import { MediaStack, MediaLightbox, type MediaItem } from "../components/MediaGallery"; // [BTL-2026-12-15]
 import DownloadReportButton from "../components/DownloadReportButton";               // [BTL-2026-12-15]
+import MultiSelectFilter, { type MsOption } from "../components/MultiSelectFilter";
 import { proposalExportColumns, proposalExportRows } from "../utils/proposalExport";
 import { useNavigate } from "react-router-dom";
 import type { DealerLoginResponse } from "../services/dealerAuthService";
@@ -142,6 +143,14 @@ const StatusPill = ({ status }: { status: string }) => {
 type ActiveFilter = "All" | "Pending" | "Approved" | "Rejected" | "NeedsRevision";
 
 // ═══════════════════════════════════════════════════════════════════════════
+// [BTL-2026-12-15] people filters
+type PplKey = "dealer" | "rsm" | "tsm" | "commando";
+const PPL_KEYS: PplKey[] = ["dealer", "rsm", "tsm", "commando"];
+const PPL_LABEL: Record<PplKey, string> = { dealer: "Dealer", rsm: "RSM", tsm: "TSM", commando: "Commando" };
+const pplVal = (p: ProposalResponse, k: PplKey): string =>
+  String((k === "dealer" ? p.dealerName : k === "rsm" ? p.rsmName : k === "tsm" ? (p as any).tsmName : p.commandoName) ?? "")
+    .replace(/\s+/g, " ").trim();
+
 export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }) {
   const navigate = useNavigate();
   const isRsm = (staff.role ?? "").toUpperCase() === "RSM";
@@ -151,14 +160,20 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
 
-  const [activeFilter, setActiveFilter] = useState<ActiveFilter>("All");
+  // [BTL-2026-12-15] Status / Month / Year are multi-select too (empty array = all)
+  const [statusF, setStatusF] = useState<string[]>([]);
+  const activeFilter: ActiveFilter = statusF.length === 1 ? statusF[0] as ActiveFilter : "All";   // for the KPI card highlight
+  const setActiveFilter = (f: ActiveFilter) => setStatusF(f === "All" ? [] : [f]);
   // [BTL-2026-12-12] status-tracker filter · Actual Budget inputs · missing-details popup
   const [stage, setStage] = useState<Stage>("");
   const [actualBudgets, setActualBudgets] = useState<Record<string, string>>({});
   const [missingPopup, setMissingPopup] = useState<MissingItem[] | null>(null);
-  const [monthFilter, setMonthFilter] = useState(MONTHS[new Date().getMonth()]);   // [BTL-2026-10-26c] default = current month
-  const [yearFilter, setYearFilter] = useState(String(new Date().getFullYear()));
+  const [monthF, setMonthF] = useState<string[]>([MONTHS[new Date().getMonth()]]);   // [BTL-2026-10-26c] default = current month
+  const [yearF, setYearF] = useState<string[]>([String(new Date().getFullYear())]);
   const [search, setSearch] = useState("");
+  // [BTL-2026-12-15] multi-select people filters (empty = all)
+  const [ppl, setPpl] = useState<Record<PplKey, string[]>>({ dealer: [], rsm: [], tsm: [], commando: [] });
+  const setPplKey = (k: PplKey) => (v: string[]) => setPpl((s) => ({ ...s, [k]: v }));
 
   const [selected, setSelected] = useState<ProposalResponse | null>(null);
   const [actualsData, setActualsData] = useState<Record<string, ActualEntry>>({});
@@ -218,13 +233,28 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const months = useMemo(() => { const s = new Set([...proposals.map((p) => p.month), MONTHS[new Date().getMonth()]]); return ["All", ...MONTHS.filter((m) => s.has(m))]; }, [proposals]);
   const years = useMemo(() => ["All", ...Array.from(new Set([...proposals.map((p) => String((p as any).year ?? "")).filter(Boolean), String(new Date().getFullYear())])).sort()], [proposals]);
 
-  const baseFiltered = useMemo(() => proposals.filter((p) => {
-    if (activeFilter !== "All" && p.status !== activeFilter) return false;
+  // [BTL-2026-12-15] period/status first, then the Dealer/RSM/TSM/Commando checkboxes
+  const periodFiltered = useMemo(() => proposals.filter((p) => {
+    if (statusF.length && !statusF.includes(p.status)) return false;
     if (stage && !stageMatch(p, stage)) return false;   // [BTL-2026-12-12]
-    if (monthFilter !== "All" && p.month !== monthFilter) return false;
-    if (yearFilter !== "All" && (p as any).year !== yearFilter) return false;
+    if (monthF.length && !monthF.includes(p.month)) return false;
+    if (yearF.length && !yearF.includes(String((p as any).year ?? ""))) return false;
     return true;
-  }), [proposals, activeFilter, stage, monthFilter, yearFilter]);
+  }), [proposals, statusF, stage, monthF, yearF]);
+  const matchPpl = useCallback((p: ProposalResponse, skip?: PplKey) =>
+    PPL_KEYS.every((k) => k === skip || ppl[k].length === 0 || ppl[k].includes(pplVal(p, k))), [ppl]);
+  const baseFiltered = useMemo(() => periodFiltered.filter((p) => matchPpl(p)), [periodFiltered, matchPpl]);
+  const pplOptions = useMemo(() => {
+    const out = {} as Record<PplKey, MsOption[]>;
+    for (const k of PPL_KEYS) {
+      const m = new Map<string, number>();
+      for (const p of periodFiltered) if (matchPpl(p, k)) { const v = pplVal(p, k); if (v) m.set(v, (m.get(v) ?? 0) + 1); }
+      for (const v of ppl[k]) if (!m.has(v)) m.set(v, 0);   // keep ticked items visible
+      out[k] = Array.from(m, ([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value));
+    }
+    return out;
+  }, [periodFiltered, matchPpl, ppl]);
+  const pplActive = PPL_KEYS.some((k) => ppl[k].length > 0);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -232,8 +262,18 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     return baseFiltered.filter((p) => [p.dealerName, p.month, p.location, p.status, p.tokenNumber, p.rsmName, (p as any).tsmName, p.commandoName].join(" ").toLowerCase().includes(q));
   }, [baseFiltered, search]);
 
-  const hasFilter = activeFilter !== "All" || monthFilter !== "All" || yearFilter !== "All";
-  const clearAll = () => { setStage(""); setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setSearch(""); };
+  const hasFilter = statusF.length > 0 || monthF.length > 0 || yearF.length > 0 || pplActive;
+  const clearAll = () => { setStage(""); setStatusF([]); setMonthF([]); setYearF([]); setSearch(""); setPpl({ dealer: [], rsm: [], tsm: [], commando: [] }); };
+  const countBy = (get: (p: ProposalResponse) => string) => {
+    const m = new Map<string, number>(); for (const p of proposals) { const v = get(p); m.set(v, (m.get(v) ?? 0) + 1); } return m;
+  };
+  const statusOpts: MsOption[] = useMemo(() => { const c = countBy((p) => p.status);
+    return [["Pending", "Pending"], ["Approved", "Approved"], ["Rejected", "Rejected"], ["NeedsRevision", "Needs Revision"]]
+      .map(([value, label]) => ({ value, label, count: c.get(value) ?? 0 })); }, [proposals]);
+  const monthOpts: MsOption[] = useMemo(() => { const c = countBy((p) => p.month);
+    return months.filter((m) => m !== "All").map((value) => ({ value, count: c.get(value) ?? 0 })); }, [proposals, months]);
+  const yearOpts: MsOption[] = useMemo(() => { const c = countBy((p) => String((p as any).year ?? ""));
+    return years.filter((y) => y !== "All").map((value) => ({ value, count: c.get(value) ?? 0 })); }, [proposals, years]);
 
   // ── [BTL-2026-11-02] sorting + pagination — default order: newest first; click a header ▲ → ▼ → off ──
   const sortedByDate = useMemo(() => [...filtered].sort((a, b) =>
@@ -248,7 +288,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     retail:     (p: ProposalResponse) => p.totalRetailTarget,
     status:     (p: ProposalResponse) => p.status,
     submitted:  (p: ProposalResponse) => p.createdAt ?? "",
-  }), []), { storageKey: "staff_proposals", pageSize: 25, resetOn: [activeFilter, monthFilter, yearFilter, search] });
+  }), []), { storageKey: "staff_proposals", pageSize: 25, resetOn: [statusF, monthF, yearF, search, ppl] });
   const pSp = { sortKey: pTbl.sortKey, sortDir: pTbl.sortDir, onSort: pTbl.onSort };
 
   const src = hasFilter ? baseFiltered : proposals;
@@ -495,8 +535,9 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
           <DownloadReportButton
             filename={`BTL_${staff.role}_${staff.displayName}`}
             title={`BTL Proposals — ${staff.displayName} (${staff.role})`}
-            subtitle={[monthFilter !== "All" ? monthFilter : "All months", yearFilter !== "All" ? yearFilter : "All years",
-              activeFilter !== "All" ? activeFilter : "All statuses", search.trim() ? `search "${search.trim()}"` : ""].filter(Boolean).join(" · ")
+            subtitle={[monthF.length ? monthF.join(", ") : "All months", yearF.length ? yearF.join(", ") : "All years",
+              statusF.length ? statusF.join(", ") : "All statuses", search.trim() ? `search "${search.trim()}"` : "",
+              ...PPL_KEYS.filter((k) => ppl[k].length).map((k) => `${PPL_LABEL[k]}: ${ppl[k].join(", ")}`)].filter(Boolean).join(" · ")
               + ` · ${filtered.length} proposals`}
             columns={proposalExportColumns}
             rows={proposalExportRows(filtered)}
@@ -551,19 +592,15 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
       )}
 
       <div className="dash-filter-bar">
-        <select className="dash-filter-select" value={activeFilter} onChange={(e) => setActiveFilter(e.target.value as ActiveFilter)}>
-          <option value="All">All Statuses</option>
-          <option value="Pending">Pending</option>
-          <option value="Approved">Approved</option>
-          <option value="Rejected">Rejected</option>
-          <option value="NeedsRevision">Needs Revision</option>
-        </select>
-        <select className="dash-filter-select" value={monthFilter} onChange={(e) => setMonthFilter(e.target.value)}>
-          {months.map((m) => <option key={m} value={m}>{m === "All" ? "All Months" : m}</option>)}
-        </select>
-        <select className="dash-filter-select" value={yearFilter} onChange={(e) => setYearFilter(e.target.value)}>
-          {years.map((y) => <option key={y} value={y}>{y === "All" ? "All Years" : y}</option>)}
-        </select>
+        {/* [BTL-2026-12-15] every filter is a checkbox multi-select */}
+        <MultiSelectFilter label="Status" allLabel="All Statuses" options={statusOpts} selected={statusF} onChange={setStatusF} width={160} />
+        <MultiSelectFilter label="Month" allLabel="All Months" options={monthOpts} selected={monthF} onChange={setMonthF} width={160} />
+        <MultiSelectFilter label="Year" allLabel="All Years" options={yearOpts} selected={yearF} onChange={setYearF} width={130} />
+        {/* [BTL-2026-12-15] Dealer always; RSM / TSM / Commando only when there is more than one to choose */}
+        {PPL_KEYS.filter((k) => k === "dealer" || pplOptions[k].length > 1 || ppl[k].length > 0).map((k) => (
+          <MultiSelectFilter key={k} label={PPL_LABEL[k]} allLabel={`All ${PPL_LABEL[k]}s`}
+            options={pplOptions[k]} selected={ppl[k]} onChange={setPplKey(k)} width={k === "dealer" ? 220 : 170} />
+        ))}
         <div style={{ position: "relative", flex: "1 1 180px" }}>
           <input className="dash-search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search dealer, RSM, TSM, token…" />
           {search && <button onClick={() => setSearch("")} style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", color: "#94a3b8", fontSize: 14 }}>✕</button>}
@@ -583,8 +620,8 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
       {/* [BTL-2026-12-12] status tracker (same statuses as Admin) + missing-details popup */}
       {/* [BTL-2026-12-15] counts across ALL months (post-activity of last month is done this month);
           clicking a card shows that list for all months */}
-      <RoleStatusBoard stage={stage} proposals={proposals}
-        onStage={(s) => { setStage(s); if (s) { setMonthFilter("All"); setYearFilter("All"); } }}/>
+      <RoleStatusBoard stage={stage} proposals={pplActive ? proposals.filter((p) => matchPpl(p)) : proposals}
+        onStage={(s) => { setStage(s); if (s) { setMonthF([]); setYearF([]); } }}/>
       {missingPopup && <MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={() => setMissingPopup(null)}
         onSave={async () => { await saveActuals({ skipCheck: true }); setMissingPopup(null); }}/>}
 
