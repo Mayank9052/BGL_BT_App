@@ -11,6 +11,9 @@
 // Data: GET /api/proposals/my-team-proposals → ProposalResponse[]
 
 import { useState, useMemo, useEffect, useCallback, type CSSProperties } from "react";
+import { MediaStack, MediaLightbox, type MediaItem } from "../components/MediaGallery"; // [BTL-2026-12-15]
+import DownloadReportButton from "../components/DownloadReportButton";               // [BTL-2026-12-15]
+import { proposalExportColumns, proposalExportRows } from "../utils/proposalExport";
 import { useNavigate } from "react-router-dom";
 import type { DealerLoginResponse } from "../services/dealerAuthService";
 import { getDealerToken } from "../services/dealerAuthService";
@@ -38,6 +41,10 @@ const fmtDate = (iso: string | null | undefined) => {
   return new Date(iso).toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" });
 };
 const API_BASE = (API_BASE_URL ?? "").replace(/\/$/, "");
+
+// [BTL-2026-12-15] list helper for the media gallery (prev/next)
+const toGallery = (arr: Array<{fileUrl:string;fileName:string;fileType:string|null}>): MediaItem[] =>
+  arr.map((m) => ({ url: m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`, name: m.fileName, type: m.fileType }));
 const resolveUrl = (u: string) => (u.startsWith("http") ? u : `${API_BASE}${u}`);
 
 // ─── GPS helper ────────────────────────────────────────────────────────────
@@ -160,7 +167,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [openActualsPanel, setOpenActualsPanel] = useState<Record<string, "photos" | "invoices" | "history">>({});
   const toggleActualsPanel = (activityId: string, panel: "photos" | "invoices" | "history") =>
     setOpenActualsPanel((prev) => ({ ...prev, [activityId]: prev[activityId] === panel ? (undefined as any) : panel }));
-  const [mediaViewer, setMediaViewer] = useState<{ url: string; name: string; type: string } | null>(null);
+  const [mediaViewer, setMediaViewer] = useState<{ url: string; name: string; type: string; list?: MediaItem[] } | null>(null);
 
   // ── CN: activities waiting for action by this staff member ──────────────────
   const [cnAwaitingRsm, setCnAwaitingRsm] = useState<CnReportRow[]>([]);
@@ -473,7 +480,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
           {toast.ok ? "✓" : "✕"} {toast.msg}
         </div>
       )}
-      {mediaViewer && <MediaViewer {...mediaViewer} onClose={() => setMediaViewer(null)} />}
+      {mediaViewer && (() => { const list = mediaViewer.list?.length ? mediaViewer.list : [{ url: mediaViewer.url, name: mediaViewer.name, type: mediaViewer.type }]; return <MediaLightbox items={list} start={Math.max(0, list.findIndex(x => x.url === mediaViewer.url))} onClose={() => setMediaViewer(null)} />; })()}
 
       <div className="dash-header">
         <div>
@@ -483,7 +490,18 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
             {" · "}{proposals.length} proposal{proposals.length !== 1 ? "s" : ""} · {stats.approved} approved · {stats.pending} pending
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {/* [BTL-2026-12-15] own-team report: only the proposals this login can see, with the filters applied */}
+          <DownloadReportButton
+            filename={`BTL_${staff.role}_${staff.displayName}`}
+            title={`BTL Proposals — ${staff.displayName} (${staff.role})`}
+            subtitle={[monthFilter !== "All" ? monthFilter : "All months", yearFilter !== "All" ? yearFilter : "All years",
+              activeFilter !== "All" ? activeFilter : "All statuses", search.trim() ? `search "${search.trim()}"` : ""].filter(Boolean).join(" · ")
+              + ` · ${filtered.length} proposals`}
+            columns={proposalExportColumns}
+            rows={proposalExportRows(filtered)}
+            label="⬇ Download Report"
+          />
           <button onClick={() => navigate("/cn-tracker")}
             style={{ background: "#1e3a5f", color: "#fff", border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>
             💳 CN Tracker
@@ -733,9 +751,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                             <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11, fontWeight: 700, color: cac > 4000 ? "#dc2626" : "#166534" }}>{cac > 0 ? `₹${cac.toLocaleString("en-IN")}` : "—"}{cac > 4000 ? " ⚠" : ""}</td>
                             <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11, color: "#7c3aed" }}>{cpl > 0 ? `₹${cpl.toLocaleString("en-IN")}` : "—"}</td>
                             <td style={{ padding: "7px 6px", textAlign: "center" }}>
-                              {(a.mediaFiles ?? []).length > 0
-                                ? <span style={{ fontSize: 11, color: "#16a34a", fontWeight: 700 }}>📸 {(a.mediaFiles ?? []).length}</span>
-                                : <span style={{ color: "#e2e8f0", fontSize: 11 }}>—</span>}
+                              <MediaStack size={40} items={toGallery(a.mediaFiles ?? [])} />
                             </td>
                             {selected.status === "Approved" && (
                               <td style={{ padding: "8px 10px", textAlign: "center" }}>
@@ -851,7 +867,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                                 const uploadTime = new Date(m.capturedAt).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true });
                                 return (
                                   <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 8, background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 7, padding: "6px 10px" }}>
-                                    <div style={{ width: 38, height: 38, flexShrink: 0, borderRadius: 5, overflow: "hidden", background: "#dcfce7", border: "1px solid #bbf7d0", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType })}>
+                                    <div style={{ width: 38, height: 38, flexShrink: 0, borderRadius: 5, overflow: "hidden", background: "#dcfce7", border: "1px solid #bbf7d0", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType, list: toGallery(d.proofMedia) })}>
                                       {isImage(m.fileType) ? <img src={url} alt={m.fileName} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : isVideo(m.fileType) ? <video src={url} muted style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <span style={{ fontSize: 20 }}>{mediaIcon(m.fileType)}</span>}
                                     </div>
                                     <div style={{ flex: 1, minWidth: 0 }}>
@@ -859,7 +875,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                                       <div style={{ fontSize: 10, color: "#6b7280", marginTop: 1 }}>🕐 {uploadTime}{m.latitude != null && m.longitude != null && <a href={mapsUrl(m.latitude!, m.longitude!)} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} style={{ marginLeft: 8, color: "#16a34a", textDecoration: "none", fontWeight: 600, fontSize: 10 }}>📍 GPS</a>}{(m.latitude == null || m.longitude == null) && <span style={{ marginLeft: 8, color: "#9ca3af", fontSize: 10 }}>No GPS</span>}</div>
                                     </div>
                                     <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
-                                      <button type="button" onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType })} style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e40af", borderRadius: 5, padding: "3px 7px", fontSize: 10, fontWeight: 600, cursor: "pointer" }}>View</button>
+                                      <button type="button" onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType, list: toGallery(d.proofMedia) })} style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e40af", borderRadius: 5, padding: "3px 7px", fontSize: 10, fontWeight: 600, cursor: "pointer" }}>View</button>
                                       <button type="button" onClick={() => removeProof(a.id, m.id)} style={{ background: "#fee2e2", border: "none", color: "#991b1b", borderRadius: 5, padding: "3px 7px", fontSize: 10, fontWeight: 600, cursor: "pointer" }}>✕</button>
                                     </div>
                                   </div>

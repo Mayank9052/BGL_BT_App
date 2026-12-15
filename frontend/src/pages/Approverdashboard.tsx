@@ -30,6 +30,7 @@ import { fetchDealerStatus, buildInactiveMatcher } from "../services/dealerStatu
 import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-10-28]
 import CnAttachments from "../components/CnAttachments";
 import CnEmailHistory from "../components/CnEmailHistory";
+import { MediaStack, MediaLightbox, type MediaItem } from "../components/MediaGallery"; // [BTL-2026-12-15]
 
 // ─── Formatters ───────────────────────────────────────────────────────────────
 // [BTL-2026-10-28] no space after ₹ so the amount never splits onto two lines
@@ -129,6 +130,10 @@ function captureGeo(): Promise<{ lat: number; lng: number } | null> {
   });
 }
 const mapsUrl = (lat: number, lng: number) => `https://maps.google.com/?q=${lat},${lng}`;
+// [BTL-2026-12-15] list helper for the media gallery (prev/next)
+const toGallery = (arr: Array<{fileUrl:string;fileName:string;fileType:string|null}>): MediaItem[] =>
+  arr.map((m) => ({ url: m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`, name: m.fileName, type: m.fileType }));
+
 
 // ─── Media helpers ────────────────────────────────────────────────────────────
 function mediaIcon(t: string | null) {
@@ -198,31 +203,9 @@ function MediaViewer({ url, name, type, onClose }: { url:string; name:string; ty
 }
 
 function ActivityMediaStrip({ activity }: { activity: ActivityResponse }) {
-  const [viewer, setViewer] = useState<{url:string;name:string;type:string|null}|null>(null);
-  const all = collectMedia(activity);
-  if (all.length === 0) return <span style={{ color:"#cbd5e1",fontSize:11 }}>—</span>;
-  return (
-    <>
-      {viewer && <MediaViewer {...viewer} onClose={()=>setViewer(null)}/>}
-      <div style={{ display:"flex",flexWrap:"wrap",gap:4 }}>
-        {all.map((m) => (
-          <button key={m.id} type="button" onClick={()=>setViewer(m)} title={m.name}
-            style={{ display:"flex",alignItems:"center",gap:4,
-              background:isImage(m.type)?"transparent":"#f1f5f9",
-              border:"1px solid #e2e8f0",borderRadius:5,
-              padding:isImage(m.type)?"2px":"3px 7px",cursor:"pointer",
-              fontSize:11,color:"#1e3a5f",fontWeight:500,overflow:"hidden" }}>
-            {isImage(m.type)
-              ? <img src={m.url} alt={m.name} style={{ width:36,height:36,objectFit:"cover",borderRadius:3 }}/>
-              : <><span style={{ fontSize:18 }}>{mediaIcon(m.type)}</span>
-                  <span style={{ overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:100 }}>{m.name}</span></>}
-          </button>
-        ))}
-      </div>
-    </>
-  );
+  // [BTL-2026-12-15] one thumbnail + "+N"; click opens gallery with prev/next
+  return <MediaStack items={collectMedia(activity)}/>;
 }
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // INTERFACES
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -458,7 +441,7 @@ export default function ApproverDashboard() {
       ...prev,
       [activityId]: prev[activityId] === panel ? undefined as any : panel
     }));
-  const [mediaViewer,      setMediaViewer]      = useState<{url:string;name:string;type:string}|null>(null);
+  const [mediaViewer,      setMediaViewer]      = useState<{url:string;name:string;type:string;list?:MediaItem[]}|null>(null);
   const [, setActivityMasterList] = useState<ActivityType[]>([]);
   const [activityGroups,     setActivityGroups]     = useState<ActivityGroup[]>([]);
   // Bulk approve
@@ -1820,7 +1803,7 @@ export default function ApproverDashboard() {
       </main>
 
       {/* Lightbox */}
-      {mediaViewer&&<MediaViewer url={mediaViewer.url} name={mediaViewer.name} type={mediaViewer.type} onClose={()=>setMediaViewer(null)}/>}
+      {mediaViewer&&(()=>{ const list=mediaViewer.list?.length?mediaViewer.list:[{url:mediaViewer.url,name:mediaViewer.name,type:mediaViewer.type}]; return <MediaLightbox items={list} start={Math.max(0,list.findIndex(x=>x.url===mediaViewer.url))} onClose={()=>setMediaViewer(null)}/>; })()}
 
       {/* ══════════ FULLSCREEN MODAL ══════════ */}
       {selected&&editData&&(
@@ -2219,7 +2202,7 @@ export default function ApproverDashboard() {
                                           const uploadTime=new Date(m.capturedAt).toLocaleString("en-IN",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:true});
                                           return (
                                             <div key={m.id} style={{ display:"flex",alignItems:"center",gap:8,background:"#f0fdf4",border:"1px solid #bbf7d0",borderRadius:7,padding:"6px 10px" }}>
-                                              <div style={{ width:38,height:38,flexShrink:0,borderRadius:5,overflow:"hidden",background:"#dcfce7",border:"1px solid #bbf7d0",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})}>
+                                              <div style={{ width:38,height:38,flexShrink:0,borderRadius:5,overflow:"hidden",background:"#dcfce7",border:"1px solid #bbf7d0",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(d.proofMedia)})}>
                                                 {isImage(m.fileType)?<img src={url} alt={m.fileName} style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:isVideo(m.fileType)?<video src={url} muted style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:<span style={{ fontSize:20 }}>{mediaIcon(m.fileType)}</span>}
                                               </div>
                                               <div style={{ flex:1,minWidth:0 }}>
@@ -2227,7 +2210,7 @@ export default function ApproverDashboard() {
                                                 <div style={{ fontSize:10,color:"#6b7280",marginTop:1 }}>🕐 {uploadTime}{m.latitude!=null&&m.longitude!=null&&<a href={mapsUrl(m.latitude!,m.longitude!)} target="_blank" rel="noreferrer" onClick={(e)=>e.stopPropagation()} style={{ marginLeft:8,color:"#16a34a",textDecoration:"none",fontWeight:600,fontSize:10 }}>📍 GPS</a>}{(m.latitude==null||m.longitude==null)&&<span style={{ marginLeft:8,color:"#9ca3af",fontSize:10 }}>No GPS</span>}</div>
                                               </div>
                                               <div style={{ display:"flex",gap:5,flexShrink:0 }}>
-                                                <button type="button" onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})} style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>View</button>
+                                                <button type="button" onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(d.proofMedia)})} style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>View</button>
                                                 <button type="button" onClick={()=>removeProof(a.id,m.id)} style={{ background:"#fee2e2",border:"none",color:"#991b1b",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>✕</button>
                                               </div>
                                             </div>
@@ -2441,7 +2424,7 @@ export default function ApproverDashboard() {
                                                       {photosOnDay.slice(0,2).map(m=>{
                                                         const url=m.fileUrl.startsWith("http")?m.fileUrl:`${API_BASE}${m.fileUrl}`;
                                                         return (
-                                                          <div key={m.id} style={{ width:26,height:26,borderRadius:3,overflow:"hidden",cursor:"pointer",border:"1px solid #bbf7d0",flexShrink:0 }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})}>
+                                                          <div key={m.id} style={{ width:26,height:26,borderRadius:3,overflow:"hidden",cursor:"pointer",border:"1px solid #bbf7d0",flexShrink:0 }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(photosOnDay)})}>
                                                             {isImage(m.fileType)?<img src={url} alt={m.fileName} style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:<span style={{ fontSize:14,lineHeight:"26px",display:"block",textAlign:"center" }}>{mediaIcon(m.fileType)}</span>}
                                                           </div>
                                                         );

@@ -16,6 +16,28 @@ public static class DealerNameMatcher
     public static string Normalize(string? s) =>
         string.IsNullOrWhiteSpace(s) ? "" : NonAlnum.Replace(s.ToLowerInvariant(), "");
 
+    // [BTL-2026-12-15] Person-name match tolerant of initials and spacing:
+    // "R Karthigaiselvan" == "Karthigai Selvan" == "KARTHIGAISELVAN R".
+    // Single-letter tokens are initials. If BOTH names carry initials they must agree,
+    // so "R Kumarswamy" != "S Kumarswamy". Core name must be >= 5 letters.
+    public static bool SamePerson(string? a, string? b)
+    {
+        if (string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)) return false;
+        if (Normalize(a) is var na && na.Length > 0 && na == Normalize(b)) return true;
+        var (ca, ia) = PersonParts(a);
+        var (cb, ib) = PersonParts(b);
+        if (ca.Length < 5 || ca != cb) return false;
+        return ia.Length == 0 || ib.Length == 0 || ia == ib;
+    }
+
+    private static (string core, string initials) PersonParts(string s)
+    {
+        var toks = Regex.Split(s.ToLowerInvariant(), "[^a-z0-9]+").Where(t => t.Length > 0).ToList();
+        var core = string.Concat(toks.Where(t => t.Length > 1));
+        var ini  = string.Concat(toks.Where(t => t.Length == 1).OrderBy(t => t));
+        return (core, ini);
+    }
+
     public static bool SameDealer(string? a, string? b)
     {
         var na = Normalize(a);

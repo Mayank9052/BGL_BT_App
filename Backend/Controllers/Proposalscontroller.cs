@@ -1222,7 +1222,7 @@ public class ProposalsController : ControllerBase
         bool IsMe(string? name, string? emails) =>
             (email.Length > 0 && !string.IsNullOrWhiteSpace(emails) &&
              emails.Split(',', ';').Any(x => string.Equals(x.Trim(), email, StringComparison.OrdinalIgnoreCase)))
-            || (nameKey.Length > 0 && DealerNameMatcher.Normalize(name) == nameKey);
+            || (nameKey.Length > 0 && DealerNameMatcher.SamePerson(name, staff.DisplayName)); // [BTL-2026-12-15] ignores initials
 
         // (a) dealers mapped to me in Dealer Mapping
         var maps = await _db.Set<DealerTeamMapping>().AsNoTracking().ToListAsync();
@@ -1231,20 +1231,25 @@ public class ProposalsController : ControllerBase
             role.Equals("TSM", StringComparison.OrdinalIgnoreCase)      ? maps.Where(m => IsMe(m.Tsm, m.TsmEmail)) :
             role.Equals("Commando", StringComparison.OrdinalIgnoreCase) ? maps.Where(m => IsMe(m.Commando, m.CommandoEmail)) :
             Enumerable.Empty<DealerTeamMapping>();
-        var dealerKeys = myMaps.Select(m => DealerNameMatcher.Normalize(m.DealerName))
+        var myMapList  = myMaps.ToList();
+        var dealerKeys = myMapList.Select(m => DealerNameMatcher.Normalize(m.DealerName))
                                .Where(k => k.Length > 0).ToHashSet();
+        // [BTL-2026-12-15] also match by dealer code (names differ between ERP and proposals)
+        var dealerCodes = myMapList.Select(m => (m.DealerCode ?? "").Trim())
+                               .Where(c => c.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         // Light projection only — no activities/media yet
         var heads = await _db.Proposals.AsNoTracking()
-            .Select(p => new { p.Id, p.DealerName, p.RsmName, p.TsmName, p.CommandoName, p.SubmittedBy })
+            .Select(p => new { p.Id, p.DealerName, p.DealerCode, p.RsmName, p.TsmName, p.CommandoName, p.SubmittedBy })
             .ToListAsync();
 
         var ids = heads.Where(h =>
                 dealerKeys.Contains(DealerNameMatcher.Normalize(h.DealerName))                                  // (a)
+             || (!string.IsNullOrWhiteSpace(h.DealerCode) && dealerCodes.Contains(h.DealerCode.Trim()))           // (a2) by code
              || (nameKey.Length > 0 && (                                                                         // (b)
-                    (role.Equals("RSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.Normalize(h.RsmName)      == nameKey) ||
-                    (role.Equals("TSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.Normalize(h.TsmName)      == nameKey) ||
-                    (role.Equals("Commando", StringComparison.OrdinalIgnoreCase) && DealerNameMatcher.Normalize(h.CommandoName) == nameKey)))
+                    (role.Equals("RSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.SamePerson(h.RsmName,      staff.DisplayName)) ||
+                    (role.Equals("TSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.SamePerson(h.TsmName,      staff.DisplayName)) ||
+                    (role.Equals("Commando", StringComparison.OrdinalIgnoreCase) && DealerNameMatcher.SamePerson(h.CommandoName, staff.DisplayName))))
              || (email.Length > 0 && string.Equals(h.SubmittedBy, email, StringComparison.OrdinalIgnoreCase))) // (c)
             .Select(h => h.Id)
             .ToList();
