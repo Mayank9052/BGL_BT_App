@@ -260,20 +260,29 @@ public class DealerAuthController : ControllerBase
 
             var baplRows = await FetchBaplDealers();
             var existingCodes = await GetExistingDealerCodes();
+            var owners = await EmailOwnersAsync();
+            var claimed = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
+            // [BTL-2026-12-15] same email rule as the import, so the preview tells the truth:
+            // an ERP email already used by another login cannot be reused (one login per email).
             var toCreate = baplRows
                 .Where(r => !existingCodes.Contains(r.CustomerCode))
-                .Select(r => new
+                .Select(r =>
                 {
-                    r.CustomerCode,
-                    r.CustomerName,
-                    r.City,
-                    r.State,
-                    r.Mobile,
-                    r.ContactPerson,
-                    proposedEmail = BuildDealerEmail(r),
-                    hasRealEmail  = !string.IsNullOrWhiteSpace(r.ContactEmail)
-                                    && r.ContactEmail.Contains('@'),
+                    var (email, usedBy) = ResolveDealerEmail(r, owners, claimed);
+                    return new
+                    {
+                        r.CustomerCode,
+                        r.CustomerName,
+                        r.City,
+                        r.State,
+                        r.Mobile,
+                        r.ContactPerson,
+                        proposedEmail = email,
+                        erpEmail      = IsErpEmail(r.ContactEmail) ? r.ContactEmail!.Trim().ToLower() : null,
+                        hasRealEmail  = usedBy is null && IsErpEmail(r.ContactEmail),
+                        emailInUseBy  = usedBy,
+                    };
                 })
                 .ToList();
 
@@ -313,6 +322,9 @@ public class DealerAuthController : ControllerBase
             int created = 0, skipped = 0, failed = 0;
             var errors       = new List<string>();
             var createdList  = new List<object>();
+            var fallbacks    = new List<object>();   // [BTL-2026-12-15] ERP email already taken → reported
+            var owners       = await EmailOwnersAsync();
+            var claimed      = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var row in baplRows)
             {
@@ -325,14 +337,11 @@ public class DealerAuthController : ControllerBase
 
                 try
                 {
-                    // Build email — real email preferred, mobile fallback, code fallback
-                    var email = BuildDealerEmail(row);
-
-                    // If email already used by another row, suffix with dealer code
-                    var emailTaken = await _db.Users
-                        .AnyAsync(u => u.Email.ToLower() == email.ToLower());
-                    if (emailTaken)
-                        email = $"{row.CustomerCode.Trim().ToLower()}@dealer.bgauss.local";
+                    // Real ERP email if no other login uses it; else dealer-code login (reported below)
+                    var (email, usedBy) = ResolveDealerEmail(row, owners, claimed);
+                    if (usedBy is not null)
+                        fallbacks.Add(new { row.CustomerCode, row.CustomerName,
+                            erpEmail = row.ContactEmail?.Trim().ToLower(), loginEmail = email, usedBy });
 
                     var nameParts    = (row.ContactPerson ?? row.CustomerName).Trim().Split(' ');
                     var firstName    = nameParts[0];
@@ -387,13 +396,15 @@ public class DealerAuthController : ControllerBase
 
             return Ok(new
             {
-                message = $"Import complete: {created} created, {skipped} already existed, {failed} failed.",
+                message = $"Import complete: {created} created, {skipped} already existed, {failed} failed." +
+                          (fallbacks.Count > 0 ? $" {fallbacks.Count} got a dealer-code login because their ERP email is already used by another login." : ""),
                 created,
                 skipped,
                 failed,
                 defaultPassword,
                 errors,
                 dealers = createdList,
+                fallbacks,
             });
         }
         catch (Exception ex)
@@ -612,6 +623,34 @@ public class DealerAuthController : ControllerBase
             .SqlQueryRaw<CountRow>("SELECT COUNT(*) AS Value FROM [dbo].[C_CustomerMaster] WHERE Active = 'Y'")
             .ToListAsync())
             .FirstOrDefault()?.Value ?? 0;
+
+    // [BTL-2026-12-15] Users.Email is unique (dealers sign in with it), so an ERP email that already
+    // belongs to another login cannot be reused. Returns the email to use + who already has the ERP email.
+    private static bool IsErpEmail(string? e) => !string.IsNullOrWhiteSpace(e) && e.Contains('@') && !e.Trim().Contains(' ');
+
+    private async Task<Dictionary<string, string>> EmailOwnersAsync() =>
+        (await _db.Users.AsNoTracking()
+            .Select(u => new { u.Email, u.DisplayName, u.DealerCode, u.Role, u.IsActive }).ToListAsync())
+        .Where(u => !string.IsNullOrWhiteSpace(u.Email))
+        .GroupBy(u => u.Email.Trim().ToLower())
+        .ToDictionary(g => g.Key, g =>
+        {
+            var u = g.First();
+            return $"{u.DisplayName}{(string.IsNullOrWhiteSpace(u.DealerCode) ? "" : $" ({u.DealerCode})")} · {u.Role}{(u.IsActive ? "" : " · inactive")}";
+        });
+
+    private static (string Email, string? UsedBy) ResolveDealerEmail(
+        BaplDealerRaw row, Dictionary<string, string> owners, Dictionary<string, string> claimed)
+    {
+        var codeEmail = $"{row.CustomerCode.Trim().ToLower()}@dealer.bgauss.local";
+        string? usedBy = null;
+        var email = BuildDealerEmail(row);
+        if (owners.TryGetValue(email, out var owner)) usedBy = owner;
+        else if (claimed.TryGetValue(email, out var other)) usedBy = $"{other} (same ERP email, in this import)";
+        if (usedBy is not null) email = codeEmail;
+        claimed.TryAdd(email, $"{row.CustomerName} ({row.CustomerCode})");
+        return (email, IsErpEmail(row.ContactEmail) ? usedBy : null);
+    }
 
     private static string BuildDealerEmail(BaplDealerRaw row)
     {

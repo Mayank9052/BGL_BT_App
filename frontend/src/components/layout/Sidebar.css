@@ -146,6 +146,12 @@
   scrollbar-width: none;
 }
 .sb-nav::-webkit-scrollbar { display: none; }
+/* [BTL-2026-12-15] headings + dividers must never shrink: with many menu items (Admin) the nav scrolls,
+   and flex-shrink squeezed "ACCOUNTS" / "ADMIN" to half height and the divider lines to nothing. */
+.sb-nav > .sb-section-lbl,
+.sb-nav > .sb-divider { flex-shrink: 0; }
+.sb-nav > .sb-section-lbl { line-height: 1.4; padding-top: 2px; }
+.sb-nav > .sb-section-lbl:empty { display: none; }   /* blank labels only added a gap */
 
 /* ── Nav link ───────────────────────────────────────────────────────────── */
 .sb-link {

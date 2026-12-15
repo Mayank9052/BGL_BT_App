@@ -1000,7 +1000,11 @@ export default function AdminUsersPage() {
                             <td style={{ padding:"4px 8px",textAlign:"center" }}>
                               {d.hasRealEmail
                                 ? <span style={{ color:"#16a34a",fontWeight:700 }}>✓</span>
-                                : <span style={{ color:"#f59e0b",fontSize:10 }}>fallback</span>}
+                                : d.emailInUseBy
+                                  ? <span title={`ERP email ${d.erpEmail ?? ""} is already used by: ${d.emailInUseBy}`}
+                                      style={{ color:"#b91c1c",fontSize:10,fontWeight:700,cursor:"help" }}>
+                                      ⚠ in use<br/><span style={{ fontWeight:400,color:"#6b7280" }}>{d.erpEmail} → {d.emailInUseBy}</span></span>
+                                  : <span style={{ color:"#f59e0b",fontSize:10 }}>fallback</span>}
                             </td>
                           </tr>
                         ))}
@@ -1010,7 +1014,9 @@ export default function AdminUsersPage() {
                 )}
                 <p style={{ fontSize:11,color:"#6b7280",margin:"8px 0 0" }}>
                   ℹ <strong>Real Email</strong> = dealer has a valid email in ERP.
-                  Fallback = mobile or dealer code <code>@dealer.bgauss.local</code>
+                  Fallback = mobile or dealer code <code>@dealer.bgauss.local</code>.
+                  <strong> ⚠ in use</strong> = the ERP email already belongs to another login (one login per email) —
+                  the dealer gets a dealer-code login; change the email of either login in Dealer Accounts if needed.
                 </p>
               </div>
             )}
@@ -1043,6 +1049,18 @@ export default function AdminUsersPage() {
                     (share securely with dealers — they can change it from their dashboard)
                   </span>
                 </div>
+                {/* [BTL-2026-12-15] dealers whose ERP email was already taken */}
+                {(bulkResult.fallbacks?.length ?? 0) > 0 && (
+                  <div style={{ fontSize:12,background:"#fef2f2",border:"1px solid #fecaca",borderRadius:8,padding:"8px 12px",marginBottom:8 }}>
+                    <strong style={{ color:"#991b1b" }}>⚠ {bulkResult.fallbacks!.length} dealer(s) got a dealer-code login</strong>
+                    <span style={{ color:"#6b7280" }}> — their ERP email already belongs to another login (one login per email):</span>
+                    <ul style={{ margin:"6px 0 0",paddingLeft:18,color:"#374151" }}>
+                      {bulkResult.fallbacks!.map((f) => (
+                        <li key={f.customerCode}><strong>{f.customerCode}</strong> {f.customerName}: login <code>{f.loginEmail}</code>
+                          {f.erpEmail && <> · ERP email <code>{f.erpEmail}</code> is used by <em>{f.usedBy}</em></>}</li>))}
+                    </ul>
+                  </div>
+                )}
                 {bulkResult.errors.length > 0 && (
                   <details style={{ fontSize:11,color:"#dc2626" }}>
                     <summary style={{ cursor:"pointer",fontWeight:600 }}>
