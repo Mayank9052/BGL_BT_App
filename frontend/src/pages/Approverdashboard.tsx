@@ -384,6 +384,8 @@ export default function ApproverDashboard() {
   const [editData,         setEditData]         = useState<EditableProposal|null>(null);
   const [isEditing,        setIsEditing]        = useState(false);
   const [note,             setNote]             = useState("");
+  // [BTL-2026-12-18] Final Approver may approve a CAC deviation: tick + mandatory reason
+  const [cacOverride,      setCacOverride]      = useState(false);
   const [sendBackNote,     setSendBackNote]     = useState("");
   const [showSendBack,     setShowSendBack]     = useState(false);
   // ── [BTL-2026-10-26c] multi-select filters (empty = All); Month & Year default to the current month ──
@@ -933,7 +935,7 @@ export default function ApproverDashboard() {
   };
 
   const openModal=(p:ProposalResponse)=>{
-    setSelected(p); setEditData(toEditable(p)); setIsEditing(false); setShowSendBack(false);
+    setSelected(p); setEditData(toEditable(p)); setIsEditing(false); setShowSendBack(false); setCacOverride(false);
     setNote(p.approverNote??""); setSendBackNote("");
     setShowNotifyDealer(false); setDealerEmailMode("dealer");
     setDealerEmailInput(p.dealerEmail??"");
@@ -1027,10 +1029,21 @@ export default function ApproverDashboard() {
   };
 
   const decide=async(action:"Approved"|"Rejected")=>{
-    if (!selected) return; setActionLoading(true);
+    if (!selected) return;
+    // [BTL-2026-12-18] CAC deviation: the reason is required and is saved at the start of the approver note
+    let finalNote = note.trim();
+    const _bg = selected.activities.reduce((s,a)=>s+calcBgAmt(a.budget,a.additionalBudget,a.bgaussShare),0);
+    const _rt = selected.totalRetailTarget;
+    const cacInfo = _rt>0 && _bg/_rt > (selected.allowedCac??4000) ? { live:_bg/_rt, allowed:selected.allowedCac??4000 } : null;
+    if (cacInfo && action==="Approved") {
+      if (!cacOverride || finalNote.length < 10) { showToast("Tick 'Approve CAC deviation' and write the reason (min 10 characters).",false); return; }
+      finalNote = `[CAC deviation approved: ₹${Math.round(cacInfo.live).toLocaleString("en-IN")} vs allowed ₹${cacInfo.allowed.toLocaleString("en-IN")}/vehicle] ${finalNote}`;
+    }
+    setActionLoading(true);
     try {
       const updated=await decideProposal(selected.id,
-        {status:action,approverNote:note.trim()||null,approvedBy:account?.username??null},instance);
+        {status:action,approverNote:finalNote||null,approvedBy:account?.username??null},instance);
+      setCacOverride(false);
       setProposals((prev)=>prev.map((p)=>p.id===updated.id?updated:p));
       setSelected(updated); initActuals(updated);
       showToast(action==="Approved"?"Approved.":"Rejected.",action==="Approved"); setNote("");
@@ -2597,9 +2610,11 @@ export default function ApproverDashboard() {
                 const liveCAC = retail>0?bgAmt/retail:0;
                 const allowedCac=selected.allowedCac??4000;
                 const cacExceedsLimit=liveCAC>allowedCac&&retail>0;
+                // [BTL-2026-12-18] lock applies to the Checker (must forward); the Final Approver IS the deviation approver
+                const cacLocked = cacExceedsLimit && !isFinalApprover;
                 return (
                   <>
-                    {cacExceedsLimit?(<div style={{ background:"#fef2f2",border:"1px solid #fecaca",borderLeft:"4px solid #ef4444",borderRadius:8,padding:"12px 16px",marginBottom:16,fontSize:13 }}><div style={{ fontWeight:700,color:"#991b1b",marginBottom:4,fontSize:14 }}>⚠ CAC Limit Exceeded — Deviation Approval Required</div><div style={{ color:"#7f1d1d" }}>Live CAC <strong>₹{Math.round(liveCAC).toLocaleString("en-IN")}</strong> exceeds allowed <strong>₹{allowedCac.toLocaleString("en-IN")}/vehicle</strong> for a <strong>{selected.type} dealer</strong>.</div><div style={{ color:"#991b1b",fontSize:12,marginTop:6,fontWeight:500 }}>🔒 Approve / Reject / Send back disabled. <strong>Forward</strong> for deviation approval.</div></div>):selected.cacWarning?(<div style={{ background:"#fefce8",border:"1px solid #fde68a",borderLeft:"3px solid #f59e0b",borderRadius:8,padding:"10px 14px",marginBottom:16,fontSize:13,color:"#92400e" }}>⚠ {selected.cacWarning}</div>):null}
+                    {cacExceedsLimit?(<div style={{ background:"#fef2f2",border:"1px solid #fecaca",borderLeft:"4px solid #ef4444",borderRadius:8,padding:"12px 16px",marginBottom:16,fontSize:13 }}><div style={{ fontWeight:700,color:"#991b1b",marginBottom:4,fontSize:14 }}>⚠ CAC Limit Exceeded — Deviation Approval Required</div><div style={{ color:"#7f1d1d" }}>Live CAC <strong>₹{Math.round(liveCAC).toLocaleString("en-IN")}</strong> exceeds allowed <strong>₹{allowedCac.toLocaleString("en-IN")}/vehicle</strong> for a <strong>{selected.type} dealer</strong>.</div><div style={{ color:"#991b1b",fontSize:12,marginTop:6,fontWeight:500 }}>{isFinalApprover?<>As Final Approver you can approve the deviation below with a reason.</>:<>🔒 Approve / Reject / Send back disabled. <strong>Forward</strong> for deviation approval.</>}</div></div>):selected.cacWarning?(<div style={{ background:"#fefce8",border:"1px solid #fde68a",borderLeft:"3px solid #f59e0b",borderRadius:8,padding:"10px 14px",marginBottom:16,fontSize:13,color:"#92400e" }}>⚠ {selected.cacWarning}</div>):null}
                     {isAdmin&&selected.status==="Pending"&&!isEditing&&(
                       <div style={{ background:"#fff",border:"1px solid #e2e8f0",borderRadius:10,padding:"20px",marginBottom:20 }}>
                         <p style={{ fontWeight:700,fontSize:14,color:"#0a2540",marginBottom:4 }}>Actions</p>
@@ -2627,17 +2642,30 @@ export default function ApproverDashboard() {
                           </div>
                         )}
                         <div className="ap-sendback-row" style={{ marginBottom:isForwardOnly?0:16 }}>
-                          <button className="ap-sendback-trigger" disabled={cacExceedsLimit} onClick={()=>setShowSendBack(v=>!v)}>↩ Send back for revision</button>
+                          <button className="ap-sendback-trigger" disabled={cacLocked} onClick={()=>setShowSendBack(v=>!v)}>↩ Send back for revision</button>
                         </div>
                         {showSendBack&&(<div className="ap-sendback-box"><p className="ap-sendback-label">Explain what needs to be revised:</p><textarea className="ap-note-input" rows={3} placeholder="e.g. Please increase target for Road Show…" value={sendBackNote} onChange={(e)=>setSendBackNote(e.target.value)}/><div className="ap-btn-row"><button className="ap-sendback-btn" disabled={actionLoading} onClick={handleSendBack}>{actionLoading?"Sending…":"↩ Send for revision"}</button><button className="ap-discard-btn" onClick={()=>{setShowSendBack(false);setSendBackNote("");}}>Cancel</button></div></div>)}
                         {isFinalApprover&&(
-                          <div style={{ marginTop:20,paddingTop:20,borderTop:"1px solid #e2e8f0",opacity:cacExceedsLimit?0.4:1,pointerEvents:cacExceedsLimit?"none":"auto" }}>
-                            {cacExceedsLimit&&<div style={{ background:"#f1f5f9",border:"1px solid #e2e8f0",borderRadius:7,padding:"10px 14px",marginBottom:14,fontSize:12,color:"#64748b",textAlign:"center",fontWeight:500 }}>🔒 Approve / Reject locked — CAC exceeds limit</div>}
+                          <div style={{ marginTop:20,paddingTop:20,borderTop:"1px solid #e2e8f0" }}>
+                            {cacExceedsLimit&&(
+                              <label style={{ display:"flex",gap:10,alignItems:"flex-start",background:cacOverride?"#fff7ed":"#fef2f2",border:`1px solid ${cacOverride?"#fdba74":"#fecaca"}`,borderRadius:8,padding:"12px 14px",marginBottom:14,cursor:"pointer" }}>
+                                <input type="checkbox" checked={cacOverride} onChange={(e)=>setCacOverride(e.target.checked)} style={{ width:17,height:17,marginTop:2,accentColor:"#ea580c",flexShrink:0 }}/>
+                                <span style={{ fontSize:13,color:"#7c2d12" }}>
+                                  <strong>Approve CAC deviation</strong> — live CAC ₹{Math.round(liveCAC).toLocaleString("en-IN")} is above the allowed ₹{allowedCac.toLocaleString("en-IN")}/vehicle.
+                                  <span style={{ display:"block",fontSize:12,color:"#9a3412",marginTop:3 }}>Write the reason below (required, min 10 characters). It is saved with the decision as the approver note.</span>
+                                </span>
+                              </label>
+                            )}
                             <p style={{ fontSize:13,color:"#6b7280",margin:"0 0 8px" }}>Final decision:</p>
-                            <textarea className="ap-note-input" rows={3} placeholder="Add a note for RSM (optional)…" value={note} onChange={(e)=>setNote(e.target.value)} disabled={cacExceedsLimit}/>
+                            <textarea className="ap-note-input" rows={3}
+                              placeholder={cacExceedsLimit?"Reason for approving the CAC deviation (required)…":"Add a note for RSM (optional)…"}
+                              value={note} onChange={(e)=>setNote(e.target.value)}
+                              style={cacExceedsLimit&&cacOverride&&note.trim().length<10?{ borderColor:"#f97316" }:undefined}/>
                             <div className="ap-btn-row">
-                              <button className="ap-approve-btn" disabled={actionLoading||cacExceedsLimit} onClick={()=>decide("Approved")}>{actionLoading?"Processing…":"✓  Approve"}</button>
-                              <button className="ap-reject-btn" disabled={actionLoading||cacExceedsLimit} onClick={()=>decide("Rejected")}>{actionLoading?"Processing…":"✕  Reject"}</button>
+                              <button className="ap-approve-btn" disabled={actionLoading||(cacExceedsLimit&&(!cacOverride||note.trim().length<10))}
+                                title={cacExceedsLimit&&!cacOverride?"Tick 'Approve CAC deviation' first":cacExceedsLimit&&note.trim().length<10?"Write the deviation reason (min 10 characters)":undefined}
+                                onClick={()=>decide("Approved")}>{actionLoading?"Processing…":cacExceedsLimit?"✓  Approve with CAC deviation":"✓  Approve"}</button>
+                              <button className="ap-reject-btn" disabled={actionLoading} onClick={()=>decide("Rejected")}>{actionLoading?"Processing…":"✕  Reject"}</button>
                             </div>
                           </div>
                         )}
