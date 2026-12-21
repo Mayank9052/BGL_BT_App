@@ -11,6 +11,7 @@ interface DealerSidebarProps {
   onLogout:      () => void;
   dealerName?:   string;
   dealerCode?:   string | null;
+  role?:         string;   // [BTL-2026-12-21] Dealer / RSM / TSM / ZSM / Commando
 }
 
 // ── Inline SVG icons — same as Sidebar.tsx ────────────────────────────────────
@@ -23,20 +24,28 @@ const Icon = ({ name, size = 18 }: { name: string; size?: number }) => {
     case "chevron-r":   return <svg style={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><polyline points="9,18 15,12 9,6"/></svg>;
     case "chevron-l":   return <svg style={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><polyline points="15,18 9,12 15,6"/></svg>;
     case "chevrons-r":  return <svg style={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><polyline points="13,17 18,12 13,7"/><polyline points="6,17 11,12 6,7"/></svg>;
+    case "cn":          return <svg style={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="2" y1="10" x2="22" y2="10"/><line x1="6" y1="15" x2="10" y2="15"/></svg>;
     case "close":       return <svg style={s} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>;
     default:            return <span style={{ width: size, display: "inline-block" }}>•</span>;
   }
 };
 
-const NAV_ITEMS = [
-  { to: "/dealer-dashboard", icon: "dashboard",   label: "Dashboard"    },
-  { to: "/dealer-proposal",  icon: "newproposal", label: "New Proposal" },
-];
+// [BTL-2026-12-21] links follow the signed-in role (staff routes live under /staff-dashboard)
+const navItemsFor = (role?: string) => {
+  const staff = !!role && role !== "Dealer";
+  return [
+    { to: staff ? "/staff-dashboard" : "/dealer-dashboard", icon: "dashboard",   label: "Dashboard"    },
+    { to: "/dealer-proposal",                                icon: "newproposal", label: "New Proposal" },
+    { to: "/cn-tracker",                                     icon: "cn",          label: "CN Tracker"   },
+  ];
+};
 
 export default function DealerSidebar({
   collapsed, mobileOpen, onToggle, onMobileClose, onLogout,
-  dealerName, dealerCode,
+  dealerName, dealerCode, role,
 }: DealerSidebarProps) {
+  const roleLabel = role || "Dealer";
+  const NAV_ITEMS = navItemsFor(role);
   const location = useLocation();
 
   useEffect(() => { onMobileClose(); }, [location.pathname]);
@@ -101,7 +110,7 @@ export default function DealerSidebar({
             borderRadius: 6, padding: "5px 10px", fontSize: 11,
             color: "rgba(255,255,255,0.6)", textAlign: "center", letterSpacing: "0.04em",
           }}>
-            DEALER PORTAL
+            {roleLabel === "Dealer" ? "DEALER PORTAL" : `${roleLabel.toUpperCase()} PORTAL`}
           </div>
         )}
 
@@ -130,7 +139,7 @@ export default function DealerSidebar({
               <div className="sb-user-info">
                 <span className="sb-user-name">{dealerName ?? "—"}</span>
                 <span className="sb-user-role">
-                  {dealerCode ? `Dealer · ${dealerCode}` : "Dealer"}
+                  {dealerCode ? `${roleLabel} · ${dealerCode}` : roleLabel}
                 </span>
               </div>
             )}

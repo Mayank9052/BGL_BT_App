@@ -134,7 +134,7 @@ public class CnController : ControllerBase
         return (a?.Proposal, a);
     }
 
-    private Task<DealerTeamMapping?> MappingFor(Proposal p) => DealerNameMatcher.FindMappingAsync(_db, p.DealerName);
+    private Task<DealerTeamMapping?> MappingFor(Proposal p) => DealerNameMatcher.FindMappingAsync(_db, p.DealerName, p.DealerCode);   // [BTL-2026-12-21] code first
 
     // ═══════════════════════════════════════════════════════════════════════════
     // VIEW MODEL

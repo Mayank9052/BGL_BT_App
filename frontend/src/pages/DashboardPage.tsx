@@ -3,6 +3,7 @@
 // pagination (10/25/50/100), ₹ amounts on one line (column widens to fit the value).
 // Grand Totals rows always cover ALL filtered rows, not just the current page.
 import { useEffect, useMemo, useState } from "react";
+import MultiSelectFilter, { type MsOption } from "../components/MultiSelectFilter";   // [BTL-2026-12-21]
 import { useNavigate } from "react-router-dom";
 import { useMsal } from "@azure/msal-react";
 import { useAuthStore } from "../store/authStore";
@@ -185,10 +186,20 @@ export default function DashboardPage() {
   const [baplCounts,   setBaplCounts]   = useState<DealerStateCount[]>([]);
   const [, setDownloading]  = useState<"excel" | "pdf" | null>(null);
   const [dlError,      setDlError]      = useState<string | null>(null);
-  const [activeFilter, setActiveFilter] = useState<ActiveFilter>("All");
-  const [stateFilter,  setStateFilter]  = useState("All");
-  const [monthFilter,  setMonthFilter]  = useState("All");
-  const [yearFilter,   setYearFilter]   = useState("All");
+  // [BTL-2026-12-21] Status / State / Month / Year are checkbox multi-selects (empty = all).
+  // The *Filter strings below are only for pills, hints and file names ("All" = nothing ticked).
+  const [statusF, setStatusF] = useState<string[]>([]);
+  const [stateF,  setStateF]  = useState<string[]>([]);
+  const [monthF,  setMonthF]  = useState<string[]>([]);
+  const [yearF,   setYearF]   = useState<string[]>([]);
+  const activeFilter = (statusF.length ? statusF.join(", ") : "All") as ActiveFilter;
+  const stateFilter  = stateF.length ? stateF.join(", ") : "All";
+  const monthFilter  = monthF.length ? monthF.join(", ") : "All";
+  const yearFilter   = yearF.length  ? yearF.join(", ")  : "All";
+  const setActiveFilter = (v: string) => setStatusF(v === "All" ? [] : [v]);
+  const setStateFilter  = (v: string) => setStateF(v === "All" ? [] : [v]);
+  const setMonthFilter  = (v: string) => setMonthF(v === "All" ? [] : [v]);
+  const setYearFilter   = (v: string) => setYearF(v === "All" ? [] : [v]);
   const [sharedSearch, setSharedSearch] = useState("");
 
   // ── Report tab state (Admin only) ──────────────────────────────────────────
@@ -196,8 +207,8 @@ export default function DashboardPage() {
   const [selectedDealerDaily, setSelectedDealerDaily] = useState<DailySummaryRow | null>(null);
   const [manualRetailTargets, setManualRetailTargets] = useState<Record<string,string>>({});
   const [dailySearch,         setDailySearch]         = useState("");
-  const [dailyStateFilter,    setDailyStateFilter]    = useState("All");
-  const [dailyActivityTypeFilter, setDailyActivityTypeFilter] = useState("All");
+  const [dailyStateF,         setDailyStateF]         = useState<string[]>([]);   // [BTL-2026-12-21]
+  const [dailyTypeF,          setDailyTypeF]          = useState<string[]>([]);
   const [mediaViewer, setMediaViewer] = useState<{url:string;name:string;type:string|null}|null>(null);
 
   useEffect(() => {
@@ -228,17 +239,26 @@ export default function DashboardPage() {
   );
 
   const handleKpiClick = (filter: ActiveFilter) =>
-    setActiveFilter((prev) => (prev === filter ? "All" : filter));
+    setStatusF((prev) => (filter === "All" || (prev.length === 1 && prev[0] === filter) ? [] : [filter]));
+
+  // [BTL-2026-12-21] dropdown options with proposal counts
+  const msOpts = (values: string[], get: (p: ProposalResponse) => string): MsOption[] => {
+    const c = new Map<string, number>();
+    for (const p of proposals) { const v = get(p); c.set(v, (c.get(v) ?? 0) + 1); }
+    return values.filter((v) => v !== "All").map((value) => ({ value, count: c.get(value) ?? 0 }));
+  };
+  const statusMsOpts: MsOption[] = [["Pending","Pending"],["Approved","Approved"],["Rejected","Rejected"],["NeedsRevision","Needs Revision"]]
+    .map(([value, label]) => ({ value, label, count: proposals.filter((p) => p.status === value).length }));
 
   const baseFiltered = useMemo(() =>
     proposals.filter((p) => {
-      if (activeFilter !== "All" && p.status !== activeFilter) return false;
-      if (stateFilter  !== "All" && p.state  !== stateFilter)  return false;
-      if (monthFilter  !== "All" && p.month  !== monthFilter)   return false;
-      if (yearFilter   !== "All" && (p as any).year !== yearFilter) return false;
+      if (statusF.length && !statusF.includes(p.status)) return false;
+      if (stateF.length  && !stateF.includes(p.state))   return false;
+      if (monthF.length  && !monthF.includes(p.month))   return false;
+      if (yearF.length   && !yearF.includes(String((p as any).year ?? ""))) return false;
       return true;
     }),
-  [proposals, activeFilter, stateFilter, monthFilter, yearFilter]);
+  [proposals, statusF, stateF, monthF, yearF]);
 
   // ── POINT 4: KPI cards reflect filtered set when any filter is active ──────
   const hasActiveFilter = activeFilter !== "All" || stateFilter !== "All" || monthFilter !== "All" || yearFilter !== "All";
@@ -258,8 +278,8 @@ export default function DashboardPage() {
 
   const currentReportFilters = useMemo((): ReportFilters => ({
     period: "monthly",
-    state:  stateFilter !== "All" ? stateFilter : undefined,
-  }), [stateFilter]);
+    state:  stateF.length === 1 ? stateF[0] : undefined,
+  }), [stateF]);
 
   // Kept for the Reports page shortcut (server-side Excel / PDF report)
   const handleDownload = async (type: "excel" | "pdf") => {
@@ -503,8 +523,8 @@ export default function DashboardPage() {
   ].filter(Boolean).length;
 
   const clearAllFilters = () => {
-    setActiveFilter("All"); setStateFilter("All");
-    setMonthFilter("All");  setYearFilter("All"); setSharedSearch("");
+    setStatusF([]); setStateF([]);
+    setMonthF([]);  setYearF([]); setSharedSearch("");
   };
 
   // ── Filename suffix reflecting whichever filters are currently active ─────
@@ -741,14 +761,14 @@ export default function DashboardPage() {
   }, [liveDailySummary]);
 
   const filteredDailySummary = useMemo(() => liveDailySummary.filter(row => {
-    if (dailyStateFilter !== "All" && row.state !== dailyStateFilter) return false;
-    if (dailyActivityTypeFilter !== "All" && row.activityType !== dailyActivityTypeFilter) return false;
+    if (dailyStateF.length && !dailyStateF.includes(row.state)) return false;
+    if (dailyTypeF.length && !dailyTypeF.includes(row.activityType)) return false;
     if (dailySearch) {
       const q = dailySearch.toLowerCase();
       return (row.dealer+row.location+row.state+row.bgMember).toLowerCase().includes(q);
     }
     return true;
-  }), [liveDailySummary, dailySearch, dailyStateFilter, dailyActivityTypeFilter]);
+  }), [liveDailySummary, dailySearch, dailyStateF, dailyTypeF]);
 
   if (loading) {
     return (
@@ -906,34 +926,11 @@ export default function DashboardPage() {
                 <div className="dash-global-filter-left">
                   <span className="dash-filter-label">Filters:</span>
 
-                  <select className="dash-filter-select dash-filter-select--inline"
-                    value={stateFilter}
-                    onChange={(e) => setStateFilter(e.target.value)}>
-                    {states.map((s) => (
-                      <option key={s} value={s}>{s === "All" ? "All States" : s}</option>
-                    ))}
-                  </select>
-                  <select className="dash-filter-select dash-filter-select--inline"
-                    value={monthFilter}
-                    onChange={(e) => setMonthFilter(e.target.value)}>
-                    {months.map((m) => (
-                      <option key={m} value={m}>{m === "All" ? "All Months" : m}</option>
-                    ))}
-                  </select>
-                  <select className="dash-filter-select dash-filter-select--inline"
-                    value={yearFilter}
-                    onChange={(e) => setYearFilter(e.target.value)}>
-                    {years.map((y) => (
-                      <option key={y} value={y}>{y === "All" ? "All Years" : y}</option>
-                    ))}
-                  </select>
-                  <select className="dash-filter-select dash-filter-select--inline"
-                    value={activeFilter}
-                    onChange={(e) => setActiveFilter(e.target.value as ActiveFilter)}>
-                    {["All","Pending","Approved","Rejected","NeedsRevision"].map((s) => (
-                      <option key={s} value={s}>{s === "All" ? "All Statuses" : s === "NeedsRevision" ? "Needs Revision" : s}</option>
-                    ))}
-                  </select>
+                  {/* [BTL-2026-12-21] checkbox multi-select dropdowns */}
+                  <MultiSelectFilter label="State"  allLabel="All States"   options={msOpts(states, (p) => p.state)}  selected={stateF}  onChange={setStateF}  width={180} />
+                  <MultiSelectFilter label="Month"  allLabel="All Months"   options={msOpts(months, (p) => p.month)}  selected={monthF}  onChange={setMonthF}  width={160} />
+                  <MultiSelectFilter label="Year"   allLabel="All Years"    options={msOpts(years, (p) => String((p as any).year ?? ""))} selected={yearF} onChange={setYearF} width={130} />
+                  <MultiSelectFilter label="Status" allLabel="All Statuses" options={statusMsOpts} selected={statusF} onChange={setStatusF} width={160} />
                   {activeFilterCount > 0 && (
                     <span className="dash-active-filter-count">{activeFilterCount} active</span>
                   )}
@@ -1322,19 +1319,10 @@ export default function DashboardPage() {
                   placeholder="🔍 Search dealer, location, state…"
                   style={{ flex:"1 1 220px",height:36,padding:"0 12px",border:"1.5px solid #e2e8f0",
                     borderRadius:8,fontSize:13,outline:"none",fontFamily:"inherit" }}/>
-                <select value={dailyStateFilter} onChange={e=>setDailyStateFilter(e.target.value)}
-                  style={{ height:36,padding:"0 10px",border:"1.5px solid #e2e8f0",borderRadius:8,
-                    fontSize:12,fontFamily:"inherit",outline:"none" }}>
-                  <option value="All">All States</option>
-                  {states.filter(s=>s!=="All").map(s=><option key={s} value={s}>{s}</option>)}
-                </select>
-                <select value={dailyActivityTypeFilter} onChange={e=>setDailyActivityTypeFilter(e.target.value)}
-                  style={{ height:36,padding:"0 10px",border:"1.5px solid #e2e8f0",borderRadius:8,
-                    fontSize:12,fontFamily:"inherit",outline:"none" }}>
-                  {dailyActivityTypes.map(t=><option key={t} value={t}>{t==="All"?"All Activity Types":t}</option>)}
-                </select>
-                {(dailySearch||dailyStateFilter!=="All"||dailyActivityTypeFilter!=="All")&&(
-                  <button onClick={()=>{setDailySearch("");setDailyStateFilter("All");setDailyActivityTypeFilter("All");}}
+                <MultiSelectFilter label="State" allLabel="All States" options={states.filter(s=>s!=="All").map(value=>({value}))} selected={dailyStateF} onChange={setDailyStateF} width={170} />
+                <MultiSelectFilter label="Activity Type" allLabel="All Activity Types" options={dailyActivityTypes.filter(t=>t!=="All").map(value=>({value}))} selected={dailyTypeF} onChange={setDailyTypeF} width={200} />
+                {(dailySearch||dailyStateF.length>0||dailyTypeF.length>0)&&(
+                  <button onClick={()=>{setDailySearch("");setDailyStateF([]);setDailyTypeF([]);}}
                     style={{ height:36,padding:"0 14px",background:"none",border:"1.5px solid #e2e8f0",
                       borderRadius:8,fontSize:12,cursor:"pointer",color:"#64748b" }}>Clear ✕</button>
                 )}

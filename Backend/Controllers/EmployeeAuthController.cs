@@ -80,6 +80,32 @@ public class EmployeeAuthController : ControllerBase
         }
     }
 
+    // ── POST /api/employee-auth/sso-exchange — Microsoft login → staff session ──  [BTL-2026-12-21]
+    // An RSM/TSM/ZSM/Commando who signs in with their @bgauss.com Microsoft account gets the
+    // SAME staff token as the password login, so they land on the same role dashboard, see the
+    // same proposals and get the same mails. Only for the signed-in user's own Users row.
+    // 404 = not a staff role → the frontend carries on with the normal Microsoft layout.
+    [HttpPost("sso-exchange")]
+    [Authorize(AuthenticationSchemes = "AzureAD")]
+    public async Task<IActionResult> SsoExchange()
+    {
+        var email = (User.FindFirstValue("preferred_username") ?? User.FindFirstValue(ClaimTypes.Email)
+                  ?? User.FindFirstValue("email") ?? User.FindFirstValue(ClaimTypes.Upn) ?? "").Trim().ToLower();
+        if (email.Length == 0) return Unauthorized(new { message = "No email in the Microsoft token." });
+
+        var user = await _db.Users.FirstOrDefaultAsync(u => u.Email.ToLower() == email
+            && (u.Role == "RSM" || u.Role == "TSM" || u.Role == "ZSM" || u.Role == "Commando"));
+        if (user is null) return NotFound(new { message = "Not a staff role." });
+        if (!user.IsActive) return StatusCode(403, new { message = "This account has been deactivated. Contact admin." });
+
+        user.LastLoginAt = DateTime.UtcNow;
+        await _db.SaveChangesAsync();
+        var token = _jwt.GenerateToken(user);
+        return Ok(new DealerLoginResponseDto(
+            token, user.Id, user.Email, user.DisplayName, user.Role,
+            user.EmployeeCode, user.DisplayName));
+    }
+
     // ── GET /api/employee-auth/bulk-preview — Admin only ──────────────────────
     [HttpGet("bulk-preview")]
     [Authorize(AuthenticationSchemes = "AzureAD")]

@@ -260,7 +260,7 @@ public class GraphEmailService : IEmailService
     // ═══════════════════════════════════════════════════════════════════════════
     public async Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
         Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
-        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName)
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName, bool reminder = false)
     {
         static string H(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
         var toList = to.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim())
@@ -280,13 +280,15 @@ public class GraphEmailService : IEmailService
                 </tr>
                 """);
         var link = $"{_settings.PortalBaseUrl.TrimEnd('/')}/";
-        var subject = BuildSubjectWithActivities("Post-Activity: details missing", p);
-        var body = Shell("#b45309", "Post-Activity — details missing", H(p.TokenNumber),
+        var subject = BuildSubjectWithActivities(reminder ? "Reminder: Post-Activity pending" : "Post-Activity: details missing", p);
+        // [BTL-2026-12-21] daily reminder (activity over, post-activity still incomplete) uses its own intro
+        var intro = reminder
+            ? $"The activity for <strong>{H(p.Month)} {H(p.Year)}</strong> is over, but its post-activity on the BTL portal is still incomplete. Please complete the details below so the activity can be approved and the credit note processed. You will get this reminder every day until it is complete."
+            : $"The post-activity for <strong>{H(p.Month)} {H(p.Year)}</strong> was saved on the BTL portal by <strong>{H(actorName)}</strong>, but the details below are still missing. Please complete them on the portal so the activity can be approved and the credit note processed.";
+        var body = Shell("#b45309", reminder ? "Reminder — Post-Activity pending" : "Post-Activity — details missing", H(p.TokenNumber),
             $"""
             <p style="margin:0 0 12px;font-size:13px;">Dear {H(p.DealerName)},<br/>
-              The post-activity for <strong>{H(p.Month)} {H(p.Year)}</strong> was saved on the BTL portal by
-              <strong>{H(actorName)}</strong>, but the details below are still missing. Please complete them
-              on the portal so the activity can be approved and the credit note processed.</p>
+              {intro}</p>
             {BuildProposalInfoTable(p)}
             <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:10px;font-size:12px;">
               <tr><th style="padding:7px 9px;background:#0a2540;color:#fff;text-align:left;font-size:11px;">Activity</th>

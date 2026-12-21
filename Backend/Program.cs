@@ -203,6 +203,9 @@ builder.Services.AddSingleton<GraphAppTokenService>();
 // (the nightly safety-net loop). Both share the same stateless logic.
 builder.Services.AddSingleton<DailyDigestService>();
 builder.Services.AddHostedService<ErpAutoSyncService>();
+// [BTL-2026-12-21] daily post-activity reminder (dealer + RSM/TSM/Commando + Checker); also run on demand
+builder.Services.AddSingleton<PostActivityReminderService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PostActivityReminderService>());
 // 27.10.2026 — midnight digest switched OFF: the state-wise summary mail now goes out
 // immediately on "Forward Selected to Final Approver" (POST /api/proposals/forward-now).
 // DailyDigestService stays registered (above) because it is still the app-only fallback sender.

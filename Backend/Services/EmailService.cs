@@ -103,7 +103,7 @@ public class EmailService : IEmailService
     // [BTL-2026-12-12] Missing post-activity details — SMTP not supported
     public Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
         Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
-        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName)
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName, bool reminder = false)
         => Task.FromResult<(bool, string?)>((false, "SMTP not supported. Use Graph."));
 
     // [BTL-2026-12-02] Post-activity submitted — SMTP not supported

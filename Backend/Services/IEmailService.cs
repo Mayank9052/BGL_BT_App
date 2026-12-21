@@ -29,7 +29,7 @@ public interface IEmailService
     // [BTL-2026-12-12] Post-activity saved with missing details → dealer + RSM/TSM/Commando + Checker
     Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
         Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
-        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName);
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName, bool reminder = false);  // [BTL-2026-12-21] reminder = daily reminder wording
 
     // Public/unauthenticated flows (forgot-password) — app-only token.
     Task<(bool Sent, string? Error)> SendPasswordResetEmailAsync(

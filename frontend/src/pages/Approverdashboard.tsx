@@ -364,9 +364,13 @@ export default function ApproverDashboard() {
   const { user }  = useAuthStore();
   const isAdmin   = user?.role === "Admin" || user?.role === "Manager";
   const myEmail         = (account?.username ?? user?.email ?? "").toLowerCase();
-  const FINAL_APPROVERS = ["vijay.maurya@bgauss.com", "durgesh.guptaa@bgauss.com"];
+  // [BTL-2026-12-21] Seema can also give the final decision (on behalf of Durgesh) once a proposal is forwarded.
+  // She stays a Checker too, so she keeps Forward / bulk-forward.
+  const DEPUTY_FINAL    = ["seema.shakya@bgauss.com"];
+  const FINAL_APPROVERS = ["vijay.maurya@bgauss.com", "durgesh.guptaa@bgauss.com", ...DEPUTY_FINAL];
   const CHECKER_EMAILS  = ["seema.shakya@bgauss.com", "shivam.khandelwal@bgauss.com"];
   const isFinalApprover = FINAL_APPROVERS.includes(myEmail);
+  const isDeputyFinal   = DEPUTY_FINAL.includes(myEmail);
   const isChecker       = isAdmin && CHECKER_EMAILS.includes(myEmail);
   const isForwardOnly   = isAdmin && !isFinalApprover;
   // ── [BTL-2026-10-26] Delete = Admin role only (not Manager) ──
@@ -479,7 +483,7 @@ export default function ApproverDashboard() {
         data = isAdmin ? await fetchProposals(instance) : await fetchMyProposals(instance);
       }
       setProposals(data);
-      if (isFinalApprover) {
+      if (isFinalApprover && !isDeputyFinal) {
         const forwarded = data.filter(
           (p: ProposalResponse) => p.checkedByEmail && p.status === "Pending"
         );
@@ -489,7 +493,7 @@ export default function ApproverDashboard() {
       }
     } catch (err) { setFetchError(err instanceof Error ? err.message : "Failed to load. Please click Refresh to try again."); }
     finally { setLoading(false); }
-  }, [instance, isAdmin, isFinalApprover]);
+  }, [instance, isAdmin, isFinalApprover, isDeputyFinal]);
 
   useEffect(()=>{ loadProposals(); },[loadProposals]);
   useEffect(()=>{
@@ -1039,6 +1043,7 @@ export default function ApproverDashboard() {
       if (!cacOverride || finalNote.length < 10) { showToast("Tick 'Approve CAC deviation' and write the reason (min 10 characters).",false); return; }
       finalNote = `[CAC deviation approved: ₹${Math.round(cacInfo.live).toLocaleString("en-IN")} vs allowed ₹${cacInfo.allowed.toLocaleString("en-IN")}/vehicle] ${finalNote}`;
     }
+    if (isDeputyFinal) finalNote = `[Final decision by ${account?.name ?? "Seema Shakya"} on behalf of Final Approver] ${finalNote}`.trim();   // [BTL-2026-12-21]
     setActionLoading(true);
     try {
       const updated=await decideProposal(selected.id,
@@ -1459,8 +1464,8 @@ export default function ApproverDashboard() {
               </div>
             </div>
             {/* [BTL-2026-10-27e] was the summary mailed? + send anything still waiting */}
-            {isAdmin&&!isFinalApprover&&<ForwardSummaryStatus instance={instance} refreshKey={proposals} lastMail={lastForwardMail}/>}
-            {isAdmin&&!isFinalApprover&&selectedIds.size>0&&(
+            {isAdmin&&(!isFinalApprover||isDeputyFinal)&&<ForwardSummaryStatus instance={instance} refreshKey={proposals} lastMail={lastForwardMail}/>}
+            {isAdmin&&(!isFinalApprover||isDeputyFinal)&&selectedIds.size>0&&(
               <div style={{ background:"#1e3a5f",borderRadius:10,padding:"12px 18px",marginBottom:12,display:"flex",alignItems:"center",gap:14,flexWrap:"wrap" }}>
                 <span style={{ color:"#e2e8f0",fontSize:13,fontWeight:600 }}>{selectedIds.size} proposal{selectedIds.size>1?"s":""} selected</span>
                 <span style={{ color:"#93c5fd",fontSize:11 }}>📧 ONE state-wise summary mail goes to the Final Approver immediately (copy to you)</span>
@@ -1509,7 +1514,7 @@ export default function ApproverDashboard() {
                     padding:"8px 14px",fontSize:13,cursor:"pointer" }}>✕ Clear</button>
               </div>
             )}
-            {isAdmin&&isFinalApprover&&selectedIds.size>0&&(
+            {isAdmin&&isFinalApprover&&!isDeputyFinal&&selectedIds.size>0&&(
               <div style={{ background:"#0a2540",borderRadius:10,padding:"12px 18px",marginBottom:12,display:"flex",alignItems:"center",gap:14,flexWrap:"wrap" }}>
                 <div style={{ display:"flex",flexDirection:"column",gap:2 }}>
                   <span style={{ color:"#e2e8f0",fontSize:13,fontWeight:600 }}>
@@ -2619,7 +2624,7 @@ export default function ApproverDashboard() {
                       <div style={{ background:"#fff",border:"1px solid #e2e8f0",borderRadius:10,padding:"20px",marginBottom:20 }}>
                         <p style={{ fontWeight:700,fontSize:14,color:"#0a2540",marginBottom:4 }}>Actions</p>
                         <p style={{ fontSize:12,color:"#64748b",marginBottom:16 }}>{isForwardOnly?"You are reviewing as Manager. Forward for final decision.":"You are the Final Approver. Review and decide."}</p>
-                        {!isFinalApprover&&(
+                        {(!isFinalApprover||isDeputyFinal)&&(
                           <div style={{ marginBottom:20,paddingBottom:20,borderBottom:"1px solid #e2e8f0" }}>
                             <p style={{ fontSize:13,color:"#6b7280",margin:"0 0 10px" }}>Forward to <strong>Final Approver</strong>{cacExceedsLimit&&<span style={{ marginLeft:6,fontSize:12,color:"#ef4444",fontWeight:600 }}>← Required (CAC exceeds limit)</span>}:</p>
                             {selected.checkedByEmail&&<div style={{ background:"#f0fdf4",border:"1px solid #bbf7d0",borderRadius:6,padding:"8px 14px",fontSize:13,color:"#166534",marginBottom:10 }}>✓ Already forwarded by {selected.checkedByEmail}{selected.checkedAt&&` on ${fmtDate(selected.checkedAt)}`}</div>}
@@ -2645,8 +2650,14 @@ export default function ApproverDashboard() {
                           <button className="ap-sendback-trigger" disabled={cacLocked} onClick={()=>setShowSendBack(v=>!v)}>↩ Send back for revision</button>
                         </div>
                         {showSendBack&&(<div className="ap-sendback-box"><p className="ap-sendback-label">Explain what needs to be revised:</p><textarea className="ap-note-input" rows={3} placeholder="e.g. Please increase target for Road Show…" value={sendBackNote} onChange={(e)=>setSendBackNote(e.target.value)}/><div className="ap-btn-row"><button className="ap-sendback-btn" disabled={actionLoading} onClick={handleSendBack}>{actionLoading?"Sending…":"↩ Send for revision"}</button><button className="ap-discard-btn" onClick={()=>{setShowSendBack(false);setSendBackNote("");}}>Cancel</button></div></div>)}
-                        {isFinalApprover&&(
+                        {isDeputyFinal&&!selected.checkedByEmail&&(
+                          <div style={{ marginTop:16,background:"#f8fafc",border:"1px solid #e2e8f0",borderRadius:8,padding:"10px 14px",fontSize:12,color:"#64748b" }}>
+                            ℹ️ Forward this proposal first — after that you can also give the final decision on behalf of the Final Approver.</div>
+                        )}
+                        {isFinalApprover&&(!isDeputyFinal||!!selected.checkedByEmail)&&(
                           <div style={{ marginTop:20,paddingTop:20,borderTop:"1px solid #e2e8f0" }}>
+                            {isDeputyFinal&&<div style={{ background:"#eff6ff",border:"1px solid #bfdbfe",borderRadius:8,padding:"9px 14px",marginBottom:12,fontSize:12,color:"#1e40af",fontWeight:600 }}>
+                              You are giving the final decision on behalf of the Final Approver (Durgesh Gupta). This is recorded in the approver note.</div>}
                             {cacExceedsLimit&&(
                               <label style={{ display:"flex",gap:10,alignItems:"flex-start",background:cacOverride?"#fff7ed":"#fef2f2",border:`1px solid ${cacOverride?"#fdba74":"#fecaca"}`,borderRadius:8,padding:"12px 14px",marginBottom:14,cursor:"pointer" }}>
                                 <input type="checkbox" checked={cacOverride} onChange={(e)=>setCacOverride(e.target.checked)} style={{ width:17,height:17,marginTop:2,accentColor:"#ea580c",flexShrink:0 }}/>

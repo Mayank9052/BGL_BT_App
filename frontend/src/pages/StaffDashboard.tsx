@@ -151,6 +151,16 @@ const pplVal = (p: ProposalResponse, k: PplKey): string =>
   String((k === "dealer" ? p.dealerName : k === "rsm" ? p.rsmName : k === "tsm" ? (p as any).tsmName : p.commandoName) ?? "")
     .replace(/\s+/g, " ").trim();
 
+// [BTL-2026-12-21] Credit Note KPI cards
+type CnKey = "rsmPending" | "rsmApproved" | "rsmRejected" | "accounts" | "processed";
+const CN_CARDS: { key: CnKey; label: string; icon: string; color: string; bg: string; hint: string; statuses: string[] }[] = [
+  { key: "rsmPending",  label: "RSM Pending",   icon: "⏳", color: "#d97706", bg: "#fffbeb", hint: "sent for RSM approval", statuses: ["SentForRsmApproval"] },
+  { key: "rsmApproved", label: "RSM Approved",  icon: "✓",  color: "#16a34a", bg: "#f0fdf4", hint: "approved by RSM",       statuses: ["RsmApproved"] },
+  { key: "rsmRejected", label: "RSM Rejected",  icon: "✕",  color: "#dc2626", bg: "#fef2f2", hint: "sent back by RSM",      statuses: ["RsmRejected"] },
+  { key: "accounts",    label: "With Accounts", icon: "🏦", color: "#2563eb", bg: "#eff6ff", hint: "sent to / with Accounts", statuses: ["SentToAccounts", "CnPending", "AccountsRevision", "AccountsRejected"] },
+  { key: "processed",   label: "CN Processed",  icon: "🧾", color: "#0f766e", bg: "#f0fdfa", hint: "credit note issued",    statuses: ["CnProcessed", "CnCleared"] },
+];
+
 export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }) {
   const navigate = useNavigate();
   const isRsm = (staff.role ?? "").toUpperCase() === "RSM";
@@ -185,8 +195,9 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [mediaViewer, setMediaViewer] = useState<{ url: string; name: string; type: string; list?: MediaItem[] } | null>(null);
 
   // ── CN: activities waiting for action by this staff member ──────────────────
-  const [cnAwaitingRsm, setCnAwaitingRsm] = useState<CnReportRow[]>([]);
-  const [cnAwaitingInvoice, setCnAwaitingInvoice] = useState<CnReportRow[]>([]);
+  const [cnAll, setCnAll] = useState<CnReportRow[]>([]);   // [BTL-2026-12-21] every CN row this login can see
+  const [cnView, setCnView] = useState<CnKey | null>(null);
+  const [cnViewTouched, setCnViewTouched] = useState(false);
 
   // [BTL-2026-11-30] Maker edit: Pending + not yet forwarded to the Final Approver, or sent back (NeedsRevision)
   const canEdit = (p: ProposalResponse) =>
@@ -218,12 +229,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
 
   const loadCnPending = useCallback(async () => {
     try {
-      const [rsm, inv] = await Promise.all([
-        fetchCnReport({ status: "SentForRsmApproval" }),
-        fetchCnReport({ status: "RsmApproved" }),
-      ]);
-      setCnAwaitingRsm(rsm);
-      setCnAwaitingInvoice(inv.filter((r) => !r.hasFinalInvoice));
+      setCnAll(await fetchCnReport({}));
     } catch { /* banner is informational — ignore */ }
   }, []);
 
@@ -498,6 +504,22 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   };
 
   // ── Render ─────────────────────────────────────────────────────────────────
+  // [BTL-2026-12-21] (hooks — must stay above the early returns) CN cards follow the same Month / Year / Dealer filters as the proposals
+  // CN requests are usually for LAST month's activities, so the cards ignore Month / Year
+  // (the default "current month" would hide them) and follow only the Dealer filter.
+  const cnScoped = useMemo(() => cnAll.filter((r) => r.cnStatus !== "NotStarted"
+    && (ppl.dealer.length === 0 || ppl.dealer.includes(String(r.dealerName ?? "").replace(/\s+/g, " ").trim()))), [cnAll, ppl]);
+  const cnGroups = useMemo(() => {
+    const g = {} as Record<CnKey, CnReportRow[]>;
+    for (const c of CN_CARDS) g[c.key] = cnScoped.filter((r) => c.statuses.includes(r.cnStatus));
+    return g;
+  }, [cnScoped]);
+  const cnAwaitingInvoiceCount = cnGroups.rsmApproved.filter((r) => !r.hasFinalInvoice).length;
+  // open the RSM-pending list by itself when an RSM has something to approve (until they pick a card)
+  useEffect(() => {
+    if (!cnViewTouched && isRsm && cnGroups.rsmPending.length > 0) setCnView("rsmPending");
+  }, [cnGroups, isRsm, cnViewTouched]);
+
   if (loading) return (
     <div className="dash-loading"><div className="dash-spinner" /><p>Loading your team's proposals…</p></div>
   );
@@ -509,7 +531,6 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     </div>
   );
 
-  const cnBannerRows = isRsm ? cnAwaitingRsm : [];
   const th = (align: CSSProperties["textAlign"] = "center", extra: CSSProperties = {}): CSSProperties =>
     ({ padding: "8px 6px", color: "#e2e8f0", textAlign: align, fontSize: 10, ...extra });
 
@@ -551,43 +572,62 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
         </div>
       </div>
 
-      {/* ══ CN — awaiting this RSM's approval ══ */}
-      {cnBannerRows.length > 0 && (
-        <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderLeft: "4px solid #f59e0b", borderRadius: 8, padding: "12px 16px", marginBottom: 14 }}>
-          <div style={{ fontWeight: 700, color: "#92400e", fontSize: 13, marginBottom: 8 }}>
-            💳 {cnBannerRows.length} Credit Note request{cnBannerRows.length !== 1 ? "s" : ""} awaiting your approval
+      {/* ══ [BTL-2026-12-21] Credit Notes — KPI cards + list (all months; follow the Dealer filter) ══ */}
+      {(
+        <div style={{ background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, padding: "14px 16px", marginBottom: 14 }}>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 800, color: "#0a2540", fontSize: 15 }}>💳 Credit Notes</span>
+            <span style={{ fontSize: 12, color: "#64748b" }}>post-activity approval status · all months{ppl.dealer.length ? " · selected dealers" : ""} · click a card to see its list</span>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {cnBannerRows.slice(0, 10).map((r) => (
-              <div key={r.activityId} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", background: "#fff", border: "1px solid #fde68a", borderRadius: 6, padding: "6px 10px", fontSize: 12 }}>
-                <span style={{ fontFamily: "monospace", color: "#1e3a5f", fontWeight: 600 }}>{r.tokenNumber}</span>
-                <span style={{ fontWeight: 600, color: "#0a2540" }}>{r.dealerName}</span>
-                <span style={{ color: "#6b7280" }}>{r.activityName} · {r.month} {r.year}</span>
-                <span style={{ color: "#374151" }}>Leads {r.actualLeads}/{r.approvedLeads} · Retail {r.actualRetail}/{r.approvedRetail}</span>
-                <button onClick={() => openActivity(r.proposalId, r.activityId)}
-                  style={{ marginLeft: "auto", background: "#f59e0b", color: "#fff", border: "none", borderRadius: 6, padding: "4px 12px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                  Review →
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 12 }}>
+            {CN_CARDS.map((c) => {
+              const rows = cnGroups[c.key];
+              const active = cnView === c.key;
+              return (
+                <button key={c.key} type="button" onClick={() => { setCnViewTouched(true); setCnView(active ? null : c.key); }}
+                  style={{ textAlign: "left", cursor: "pointer", background: active ? c.bg : "#fff",
+                    borderStyle: "solid", borderWidth: "4px 1px 1px 1px", borderColor: active ? c.color : `${c.color} #e2e8f0 #e2e8f0 #e2e8f0`, borderRadius: 10,
+                    padding: "10px 12px", boxShadow: active ? `0 0 0 2px ${c.color}22` : "0 1px 2px rgba(15,23,42,0.05)" }}>
+                  <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: "0.05em", color: "#475569", textTransform: "uppercase" }}>{c.icon} {c.label}</div>
+                  <div style={{ fontSize: 26, fontWeight: 800, color: c.color, lineHeight: 1.2, marginTop: 4 }}>{rows.length}</div>
+                  <div style={{ fontSize: 11, color: "#64748b", minHeight: 15 }}>
+                    {c.key === "rsmApproved" && cnAwaitingInvoiceCount > 0 ? `${cnAwaitingInvoiceCount} waiting for dealer invoice`
+                      : c.key === "rsmPending" && isRsm && rows.length > 0 ? "awaiting your approval" : c.hint}
+                  </div>
                 </button>
+              );
+            })}
+          </div>
+          {cnView && (() => {
+            const c = CN_CARDS.find((x) => x.key === cnView)!;
+            const rows = cnGroups[cnView];
+            return (
+              <div style={{ border: `1px solid ${c.color}55`, background: c.bg, borderRadius: 10, padding: "10px 12px" }}>
+                <div style={{ fontWeight: 700, color: "#0a2540", fontSize: 13, marginBottom: 8 }}>
+                  {c.icon} {c.label} — {rows.length} activit{rows.length === 1 ? "y" : "ies"}
+                </div>
+                {rows.length === 0 && <div style={{ fontSize: 12, color: "#64748b" }}>Nothing here for the selected filters.</div>}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 340, overflowY: "auto" }}>
+                  {rows.slice(0, 50).map((r) => (
+                    <div key={r.activityId} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", background: "#fff",
+                      border: "1px solid #e2e8f0", borderRadius: 7, padding: "7px 10px", fontSize: 12 }}>
+                      <span style={{ fontFamily: "monospace", color: "#1e3a5f", fontWeight: 600 }}>{r.tokenNumber}</span>
+                      <span style={{ fontWeight: 600, color: "#0a2540" }}>{r.dealerName}</span>
+                      <span style={{ color: "#6b7280" }}>{r.activityName} · {r.month} {r.year}</span>
+                      <span style={{ color: "#374151" }}>Leads {r.actualLeads}/{r.approvedLeads} · Retail {r.actualRetail}/{r.approvedRetail}</span>
+                      {cnView === "rsmApproved" && !r.hasFinalInvoice && <span style={{ fontSize: 11, color: "#1e40af", background: "#dbeafe", borderRadius: 10, padding: "1px 8px", fontWeight: 600 }}>🧾 invoice pending</span>}
+                      {r.cnNumber && <span style={{ fontSize: 11, color: "#0f766e", fontWeight: 600 }}>CN {r.cnNumber}</span>}
+                      <button onClick={() => openActivity(r.proposalId, r.activityId)}
+                        style={{ marginLeft: "auto", background: c.color, color: "#fff", border: "none", borderRadius: 6, padding: "4px 12px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
+                        {cnView === "rsmPending" && isRsm ? "Review →" : "Open →"}
+                      </button>
+                    </div>
+                  ))}
+                  {rows.length > 50 && <span style={{ fontSize: 11, color: "#475569" }}>+{rows.length - 50} more — open CN Tracker.</span>}
+                </div>
               </div>
-            ))}
-            {cnBannerRows.length > 10 && <span style={{ fontSize: 11, color: "#92400e" }}>+{cnBannerRows.length - 10} more — open CN Tracker.</span>}
-          </div>
-        </div>
-      )}
-
-      {/* ══ CN — RSM-approved, waiting for the BGauss-name invoice ══ */}
-      {cnAwaitingInvoice.length > 0 && (
-        <div style={{ background: "#eff6ff", border: "1px solid #bfdbfe", borderLeft: "4px solid #3b82f6", borderRadius: 8, padding: "10px 16px", marginBottom: 14, fontSize: 12, color: "#1e40af" }}>
-          <strong>🧾 {cnAwaitingInvoice.length} CN{cnAwaitingInvoice.length !== 1 ? "s" : ""} approved — waiting for the dealer's invoice in BGauss's name.</strong>{" "}
-          Follow up with the dealer, or upload it from Post-Activity → Credit Note:
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-            {cnAwaitingInvoice.slice(0, 8).map((r) => (
-              <button key={r.activityId} onClick={() => openActivity(r.proposalId, r.activityId)}
-                style={{ background: "#fff", border: "1px solid #bfdbfe", color: "#1e40af", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 600, cursor: "pointer" }}>
-                {r.dealerName} · {r.activityName}
-              </button>
-            ))}
-          </div>
+            );
+          })()}
         </div>
       )}
 

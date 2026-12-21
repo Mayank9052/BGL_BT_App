@@ -12,7 +12,7 @@ import DashboardPage from "./pages/DashboardPage";
 import RSMProposalForm from "./pages/RSMForm";
 import AdminUsersPage from "./pages/AdminUsersPage";
 import { useAuthStore } from "./store/authStore";
-import { syncUserWithBackend } from "./services/authService";
+import { syncUserWithBackend, getAccessToken } from "./services/authService";
 import ApproverDashboard from "./pages/Approverdashboard";
 import ForgotPasswordPage from "./pages/ForgotPasswordPage";
 import ResetPasswordPage from "./pages/ResetPasswordPage";
@@ -20,7 +20,7 @@ import ReportsPage from "./pages/ReportsPage";
 import DealerDashboard from "./pages/DealerDashboard";
 import StaffDashboard from "./pages/StaffDashboard";
 import ChatTestPage from "./pages/ChatTestPage";
-import { getDealerUser, type DealerLoginResponse } from "./services/dealerAuthService";
+import { getDealerUser, ssoStaffExchange, type DealerLoginResponse } from "./services/dealerAuthService";
 import AdminAuditLogPage from "./pages/AdminAuditLogPage";
 import AdminDealerMapPage from "./pages/AdminDealerMapPage";
 import AutoUpdateChecker from "./components/AutoUpdateChecker";
@@ -41,13 +41,27 @@ export default function App() {
     setDealer(getDealerUser());
   }, []);
 
+  // [BTL-2026-12-21] true while a Microsoft login is being checked for a staff role,
+  // so an RSM/TSM/Commando never sees the admin layout flash before their dashboard.
+  const [ssoChecking, setSsoChecking] = useState(false);
+
   useEffect(() => {
     if (isAuthenticated && inProgress === InteractionStatus.None) {
       setLoading(true);
+      setSsoChecking(true);
       syncUserWithBackend(instance)
-        .then(setUser)
+        .then(async (u) => {
+          setUser(u);
+          // [BTL-2026-12-21] RSM / TSM / ZSM / Commando on Microsoft → same staff dashboard as the password login
+          if (STAFF_ROLES.has(u.role)) {
+            try {
+              const s = await ssoStaffExchange(await getAccessToken(instance));
+              if (s) setDealer(s);
+            } catch (e) { console.error("Staff session from Microsoft login failed", e); }
+          }
+        })
         .catch(console.error)
-        .finally(() => setLoading(false));
+        .finally(() => { setLoading(false); setSsoChecking(false); });
     }
   }, [isAuthenticated, inProgress]);
 
@@ -100,6 +114,9 @@ export default function App() {
           <Route path="/forgot-password" element={<ForgotPasswordPage />} />
           <Route path="/reset-password"  element={<ResetPasswordPage />} />
         </Routes>
+      ) : isAuthenticated && ssoChecking ? (
+        <div style={{ minHeight: "100vh", display: "flex", alignItems: "center", justifyContent: "center",
+          color: "#64748b", fontSize: 15, fontFamily: "inherit" }}>Opening your dashboard…</div>
       ) : isAuthenticated ? (
         // ── Microsoft SSO login — AppLayout (RSM / Manager / Admin) ───────────
         <Routes>
