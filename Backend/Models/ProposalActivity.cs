@@ -83,6 +83,17 @@ public class ProposalActivity
 
     public string? DailyData { get; set; }
 
+    // [BTL-2026-12-12] actual expense entered in post-activity (may differ from the approved budget)
+    public decimal?        ActualBudget      { get; set; }
+    // [BTL-2026-12-12] last "missing post-activity details" mail (max one per day)
+    public DateTimeOffset? MissingInfoMailAt { get; set; }
+
+    // [BTL-2026-12-15] Post-activity "Forfeit": activity not done / claim given up → no CN, no reminders
+    public bool            Forfeited     { get; set; }
+    public string?         ForfeitReason { get; set; }
+    public string?         ForfeitedBy   { get; set; }
+    public DateTimeOffset? ForfeitedAt   { get; set; }
+
     public List<ActivityMedia> MediaFiles { get; set; } = new();
 }
 

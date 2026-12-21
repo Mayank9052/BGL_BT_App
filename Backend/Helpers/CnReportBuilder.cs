@@ -43,7 +43,8 @@ public record CnReportRow(
     int      VendorInvoiceCount,
     bool     HasFinalInvoice,
     string   CnStatus,
-    string?  CnNumber);
+    string?  CnNumber,
+    decimal? EnteredActualBudget = null);   // [BTL-2026-12-12] post-activity "Actual Budget"
 
 public static class CnReportBuilder
 {
@@ -86,7 +87,8 @@ public static class CnReportBuilder
             leadsSrc, retailSrc,
             photos, invoices,
             !string.IsNullOrWhiteSpace(a.CnFinalInvoiceUrl),
-            a.CnStatus.ToString(), a.CnNumber);
+            a.CnStatus.ToString(), a.CnNumber,
+            a.ActualBudget is > 0 ? a.ActualBudget : null);
     }
 
     public static (int Leads, int Retail, string LeadsSource, string RetailSource) SumActuals(string? dailyJson)

@@ -92,9 +92,15 @@ public class EmployeeAuthController : ControllerBase
 
             var rows = await FetchEligibleEmployees();
             var existingCodes = await GetExistingEmployeeCodes();
+            // [BTL-2026-11-30] people who already have a login under the same e-mail / name are NOT "to create"
+            var allUsers = await _db.Users.AsNoTracking().ToListAsync();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             var toCreate = rows
                 .Where(r => !existingCodes.Contains(r.EmployeeCode))
+                .Where(r => StaffAccountMatcher.Match(allUsers, r.EmailId,
+                                r.EmployeeName, EmployeeRoleMap.ToRole(r.DesignationId) ?? (r.DesignationId == 8 ? "RSM" : null)) is null)
+                .Where(r => !StaffAccountMatcher.IsRealEmail(r.EmailId) || seen.Add(r.EmailId.Trim()))   // same e-mail twice in ERP → once
                 .Select(r => new
                 {
                     r.EmployeeCode,
@@ -134,6 +140,8 @@ public class EmployeeAuthController : ControllerBase
 
             var rows          = await FetchEligibleEmployees();
             var existingCodes = await GetExistingEmployeeCodes();
+            var allUsers      = await _db.Users.ToListAsync();   // [BTL-2026-11-30] tracked: a match gets its code linked
+            int linked = 0;
 
             const string defaultPassword = "Auto@123";
             var passwordHash = PasswordHasher.Hash(defaultPassword);
@@ -149,14 +157,22 @@ public class EmployeeAuthController : ControllerBase
                 var role = EmployeeRoleMap.ToRole(row.DesignationId) ?? (row.DesignationId == 8 ? "RSM" : null);
                 if (role is null) { skipped++; continue; } // not an RSM/TSM/ZSM/Commando/Manager designation
 
+                // [BTL-2026-11-30] same person already has a login → link the ERP code, never a 2nd login
+                var same = StaffAccountMatcher.Match(allUsers, row.EmailId, row.EmployeeName, role);
+                if (same is not null)
+                {
+                    if (StaffAccountMatcher.Link(same, row.EmployeeCode)) { existingCodes.Add(row.EmployeeCode); linked++; }
+                    skipped++;
+                    continue;
+                }
+
                 try
                 {
-                    var email = !string.IsNullOrWhiteSpace(row.EmailId) && row.EmailId.Contains('@')
+                    var email = StaffAccountMatcher.IsRealEmail(row.EmailId)
                         ? row.EmailId.Trim().ToLower()
                         : $"{row.EmployeeCode.Trim().ToLower()}@staff.bgauss.local";
 
-                    var emailTaken = await _db.Users.AnyAsync(u => u.Email.ToLower() == email);
-                    if (emailTaken)
+                    if (allUsers.Any(u => string.Equals(u.Email, email, StringComparison.OrdinalIgnoreCase)))
                         email = $"{row.EmployeeCode.Trim().ToLower()}@staff.bgauss.local";
 
                     var nameParts = row.EmployeeName.Trim().Split(' ');
@@ -176,6 +192,8 @@ public class EmployeeAuthController : ControllerBase
                     };
 
                     _db.Users.Add(user);
+                    allUsers.Add(user);
+                    existingCodes.Add(row.EmployeeCode);
                     created++;
                     createdList.Add(new { row.EmployeeCode, row.EmployeeName, role, email });
 
@@ -188,7 +206,7 @@ public class EmployeeAuthController : ControllerBase
                 }
             }
 
-            if (created % 50 != 0) await _db.SaveChangesAsync();
+            if (created % 50 != 0 || linked > 0) await _db.SaveChangesAsync();
 
             _logger.LogInformation(
                 "Bulk staff import by {Admin}: created={C}, skipped={S}, failed={F}",
@@ -196,8 +214,9 @@ public class EmployeeAuthController : ControllerBase
 
             return Ok(new
             {
-                message = $"Import complete: {created} created, {skipped} already existed/ineligible, {failed} failed.",
-                created, skipped, failed, defaultPassword, errors, employees = createdList,
+                message = $"Import complete: {created} created, {skipped} already existed/ineligible" +
+                          (linked > 0 ? $" ({linked} existing login(s) linked to their ERP code)" : "") + $", {failed} failed.",
+                created, skipped, failed, linked, defaultPassword, errors, employees = createdList,
             });
         }
         catch (Exception ex)
@@ -257,6 +276,62 @@ public class EmployeeAuthController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogError(ex, "Failed to toggle staff {Id}", id);
+            return StatusCode(500, new { message = ex.Message, inner = ex.InnerException?.Message });
+        }
+    }
+
+    // ── DELETE /api/employee-auth/{id} — Admin only ───────────────────────────
+    // [BTL-2026-11-30] Permanently removes a DUPLICATE staff login. Rules (server-side):
+    //   • RSM / TSM / ZSM / Commando accounts only
+    //   • must be Inactive (deactivate first)
+    //   • another ACTIVE staff account with the same e-mail or the same name must exist
+    //     → the real person keeps exactly one working login. Proposals / mappings store
+    //       names & e-mails (not this Id), so nothing else is affected.
+    [HttpDelete("{id:int}")]
+    [Authorize(AuthenticationSchemes = "AzureAD")]
+    public async Task<IActionResult> DeleteDuplicateStaff(int id)
+    {
+        try
+        {
+            var guard = await EnsureCallerIsAdmin();
+            if (guard.Error is not null) return guard.Error;
+
+            var staff = await _db.Users.FirstOrDefaultAsync(u => u.Id == id && StaffAccountMatcher.StaffRoles.Contains(u.Role));
+            if (staff is null) return NotFound(new { message = "Staff account not found." });
+            if (staff.IsActive)
+                return Conflict(new { message = $"{staff.DisplayName} is Active — deactivate the duplicate first, then delete it." });
+
+            var key = DealerNameMatcher.Normalize(staff.DisplayName);
+            var others = await _db.Users.AsNoTracking()
+                .Where(u => u.Id != id && u.IsActive && StaffAccountMatcher.StaffRoles.Contains(u.Role))
+                .Select(u => new { u.Id, u.Email, u.DisplayName })
+                .ToListAsync();
+            var keeper = others.FirstOrDefault(o =>
+                   string.Equals((o.Email ?? "").Trim(), (staff.Email ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                || (key.Length > 0 && DealerNameMatcher.Normalize(o.DisplayName) == key));
+            if (keeper is null)
+                return Conflict(new { message = $"{staff.DisplayName} is not a duplicate (no other active login with the same e-mail or name). Keep it Inactive instead of deleting." });
+
+            var sessions = _db.Set<UserSession>().Where(s => s.UserId == id);
+            _db.RemoveRange(sessions);
+            _db.Users.Remove(staff);
+            await _db.SaveChangesAsync();
+
+            _logger.LogWarning("Admin {Admin} deleted duplicate staff login {Id} {Email} ({Name}); kept {KeepId}.",
+                guard.CallerEmail, id, staff.Email, staff.DisplayName, keeper.Id);
+            await _audit.LogAsync(guard.CallerEmail!, "Admin", "Admin", "AzureAD", "StaffDuplicateDeleted",
+                targetEmail: staff.Email, details: $"Deleted duplicate login #{id} ({staff.DisplayName}, code {staff.EmployeeCode ?? "—"}); kept #{keeper.Id}");
+
+            return Ok(new { deleted = true, id, keptId = keeper.Id });
+        }
+        catch (DbUpdateException ex)
+        {
+            _logger.LogWarning(ex, "Delete blocked for staff {Id}", id);
+            return Conflict(new { message = "This login is still referenced by other records and cannot be deleted. It stays Inactive." });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to delete staff {Id}", id);
             return StatusCode(500, new { message = ex.Message, inner = ex.InnerException?.Message });
         }
     }

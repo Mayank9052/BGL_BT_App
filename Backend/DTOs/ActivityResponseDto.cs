@@ -30,5 +30,18 @@ public record ActivityResponseDto(
     [property: JsonPropertyName("mediaFileName")]    string?   MediaFileName,
     [property: JsonPropertyName("mediaFileType")]    string?   MediaFileType,
     [property: JsonPropertyName("mediaFiles")]       List<ActivityMediaDto> MediaFiles,
-    [property: JsonPropertyName("dailyData")]  string? DailyData = null
+    [property: JsonPropertyName("dailyData")]  string? DailyData = null,
+    // [BTL-2026-12-10] post-activity approval (existing CN workflow) for list pages
+    [property: JsonPropertyName("cnStatus")]            string?         CnStatus            = null,
+    [property: JsonPropertyName("cnRsmDecidedAt")]      DateTimeOffset? CnRsmDecidedAt      = null,
+    [property: JsonPropertyName("cnRsmDecidedByEmail")] string?         CnRsmDecidedByEmail = null,
+    [property: JsonPropertyName("cnRsmDecisionNote")]   string?         CnRsmDecisionNote   = null,
+    // [BTL-2026-12-12]
+    [property: JsonPropertyName("actualBudget")]        decimal?        ActualBudget        = null,
+    [property: JsonPropertyName("cnInvoiceAmount")]     decimal?        CnInvoiceAmount     = null,
+    // [BTL-2026-12-15] forfeit
+    [property: JsonPropertyName("forfeited")]           bool            Forfeited           = false,
+    [property: JsonPropertyName("forfeitReason")]       string?         ForfeitReason       = null,
+    [property: JsonPropertyName("forfeitedBy")]         string?         ForfeitedBy         = null,
+    [property: JsonPropertyName("forfeitedAt")]         DateTimeOffset? ForfeitedAt         = null
 );

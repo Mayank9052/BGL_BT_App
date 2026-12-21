@@ -4,13 +4,18 @@
 // Dealer-specific: JWT auth, revision edit, NeedsRevision banner.
 // My Team = Dealer Mapping (GET /api/dealer-team-mapping/my-team), fallback = latest proposal.
 import { useState, useMemo, useEffect, useCallback } from "react";
+import { MediaStack, MediaLightbox, type MediaItem } from "../components/MediaGallery"; // [BTL-2026-12-15]
+import DownloadReportButton from "../components/DownloadReportButton";               // [BTL-2026-12-15]
+import { proposalExportColumns, proposalExportRows } from "../utils/proposalExport";
 import { useNavigate } from "react-router-dom";
 import { fetchMyDealerProposals, type ProposalResponse } from "../services/proposalService";
 import { getDealerToken } from "../services/dealerAuthService";
-import * as XLSX from "xlsx";
 import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-11-02]
 import "./DealerDashboard.css";
 import CnPanel from "../components/CnPanel";
+import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
+import RoleStatusBoard, { stageMatch, type Stage } from "../components/RoleStatusBoard";   // [BTL-2026-12-12]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem, ForfeitControl, readApiError } from "../components/PostActivityChecks";   // [BTL-2026-12-15] forfeit
 import DailyHistoryPanel, {
   LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
 } from "../components/DailyHistoryPanel";
@@ -26,6 +31,10 @@ const fmtDate = (iso: string | null | undefined) => {
   return new Date(iso).toLocaleDateString("en-IN", { day:"2-digit", month:"short", year:"numeric" });
 };
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/$/, "");
+
+// [BTL-2026-12-15] list helper for the media gallery (prev/next)
+const toGallery = (arr: Array<{fileUrl:string;fileName:string;fileType:string|null}>): MediaItem[] =>
+  arr.map((m) => ({ url: m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`, name: m.fileName, type: m.fileType }));
 const resolveUrl = (u: string) => (u.startsWith("http") ? u : `${API_BASE}${u}`);
 
 // ─── GPS helper ───────────────────────────────────────────────────────────────
@@ -224,6 +233,10 @@ export default function DealerDashboard() {
 
   // ── Filters ───────────────────────────────────────────────────────────────
   const [activeFilter, setActiveFilter] = useState<ActiveFilter>("All");
+  // [BTL-2026-12-12] status-tracker filter · Actual Budget inputs · missing-details popup
+  const [stage, setStage] = useState<Stage>("");
+  const [actualBudgets, setActualBudgets] = useState<Record<string, string>>({});
+  const [missingPopup, setMissingPopup] = useState<MissingItem[] | null>(null);
   const [monthFilter,  setMonthFilter]  = useState("All");
   const [yearFilter,   setYearFilter]   = useState("All");
   const [dealerFilter, setDealerFilter] = useState("All");
@@ -242,7 +255,7 @@ export default function DealerDashboard() {
   const [openActualsPanel, setOpenActualsPanel] = useState<Record<string,"photos"|"invoices"|"history">>({});
   const toggleActualsPanel = (activityId:string, panel:"photos"|"invoices"|"history") =>
     setOpenActualsPanel(prev => ({ ...prev, [activityId]: prev[activityId]===panel?undefined as any:panel }));
-  const [mediaViewer, setMediaViewer] = useState<{url:string;name:string;type:string}|null>(null);
+  const [mediaViewer, setMediaViewer] = useState<{url:string;name:string;type:string;list?:MediaItem[]}|null>(null);
   const [teamHistoryOpen, setTeamHistoryOpen] = useState<{ role: "RSM"|"TSM"|"Commando"; name: string } | null>(null);
   const showToast = (msg:string, ok:boolean) => {
     setToast({ msg, ok });
@@ -291,16 +304,21 @@ export default function DealerDashboard() {
     ].filter(Boolean))).sort((a, b) => a.localeCompare(b))], [proposals, myDealers]);
   const showDealerCol = isStaff || new Set(proposals.map(p => p.dealerName)).size > 1;
   const normName = (s?: string | null) => (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  const editPath = (id: string) => isStaff ? `/rsm-form?edit=${id}` : `/dealer-proposal?edit=${id}`;
+  // [BTL-2026-11-30] staff layout has no /rsm-form route → /staff-proposal
+  const editPath = (id: string) => isStaff ? `/staff-proposal?edit=${id}` : `/dealer-proposal?edit=${id}`;
+  // Maker may edit while Pending and NOT yet forwarded to the Final Approver, or when sent back.
+  const canEdit = (p: ProposalResponse) =>
+    p.status === "NeedsRevision" || p.status === "Pending";   // [BTL-2026-12-12] until the final decision
   const newPath  = isStaff ? "/rsm-form" : "/dealer-proposal";
 
   const baseFiltered = useMemo(() => proposals.filter(p => {
     if (activeFilter !== "All" && p.status !== activeFilter) return false;
+    if (stage && !stageMatch(p, stage)) return false;   // [BTL-2026-12-12]
     if (monthFilter  !== "All" && p.month  !== monthFilter)  return false;
     if (yearFilter   !== "All" && (p as any).year !== yearFilter) return false;
     if (dealerFilter !== "All" && normName(p.dealerName) !== normName(dealerFilter)) return false;
     return true;
-  }), [proposals, activeFilter, monthFilter, yearFilter, dealerFilter]);
+  }), [proposals, activeFilter, stage, monthFilter, yearFilter, dealerFilter]);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -311,7 +329,7 @@ export default function DealerDashboard() {
   }, [baseFiltered, search]);
 
   const hasFilter = activeFilter !== "All" || monthFilter !== "All" || yearFilter !== "All" || dealerFilter !== "All";
-  const clearAll = () => { setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setDealerFilter("All"); setSearch(""); };
+  const clearAll = () => { setStage(""); setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setDealerFilter("All"); setSearch(""); };
 
   // ── [BTL-2026-11-02] sorting + pagination — default order: newest first; click a header ▲ → ▼ → off ──
   const propGetters = useMemo(() => ({
@@ -390,36 +408,6 @@ export default function DealerDashboard() {
     totalLead:      proposals.reduce((s, p) => s + p.totalLeadTarget, 0),
   }), [proposals]);
 
-  // ── Download Report — one row per activity ─────────────────────────────────
-  const handleDownloadReport = () => {
-    const rows: (string | number)[][] = [
-      ["Token", "Dealer", "Month", "Year", "Activity Name", "Category", "RSM", "TSM", "Commando", "Submitted By",
-       "Lead Target", "Retail Target", "Budget (₹)", "Status", "Submitted On"],
-    ];
-    for (const p of proposals) {
-      for (const a of p.activities) {
-        rows.push([
-          p.tokenNumber ?? "—", p.dealerName, p.month, (p as any).year ?? "—",
-          a.activityType, a.category ?? "—",
-          p.rsmName || "—", (p as any).tsmName || "—", p.commandoName || "—",
-          p.submittedByDisplayName || p.submittedBy || "—",
-          a.leadTarget, a.retailTarget, Math.round(a.budget + (a.additionalBudget || 0)),
-          p.status === "NeedsRevision" ? "Needs Revision" : p.status,
-          p.createdAt ? new Date(p.createdAt).toLocaleDateString("en-IN") : "—",
-        ]);
-      }
-    }
-    const ws = XLSX.utils.aoa_to_sheet(rows);
-    ws["!cols"] = [
-      { wch: 14 }, { wch: 32 }, { wch: 12 }, { wch: 8 }, { wch: 24 }, { wch: 10 },
-      { wch: 20 }, { wch: 20 }, { wch: 20 }, { wch: 24 }, { wch: 12 }, { wch: 12 },
-      { wch: 14 }, { wch: 14 }, { wch: 14 },
-    ];
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "My Proposals");
-    const base = isStaff ? `My_Dealers_${role}` : (proposals[0]?.dealerName || "Dealer");
-    XLSX.writeFile(wb, `${base.replace(/[^a-z0-9]/gi, "_")}_BTL_Report.xlsx`);
-  };
 
   // ── Post-Activity: init actualsData when opening a proposal ───────────────
   const initActuals = useCallback((p:ProposalResponse) => {
@@ -603,7 +591,8 @@ export default function DealerDashboard() {
   };
 
   // ── Save actuals (dealer JWT) — backend route is PATCH ────────────────────
-  const saveActuals = async () => {
+  useEffect(() => { setActualBudgets(selected ? budgetsFrom(selected.activities) : {}); }, [selected]);
+  const saveActuals = async (opts?: { skipCheck?: boolean }) => {
     if (!selected || actualsLoading) return;
     {
       const rng = getActualDateRange(selected.month, (selected as any).year);
@@ -618,6 +607,11 @@ export default function DealerDashboard() {
       });
       if (badOrder) { showToast(`"${badOrder.activityType}": Actual End cannot be before Actual Start.`, false); return; }
     }
+    // [BTL-2026-12-12] something missing → popup first (Go back / Save anyway & notify)
+    if (!opts?.skipCheck) {
+      const miss = missingFromForm(selected.activities as any, actualsData as any, actualBudgets);
+      if (miss.length) { setMissingPopup(miss); return; }
+    }
     setActualsLoading(true);
     try {
       const payload = selected.activities.map(a => {
@@ -630,6 +624,7 @@ export default function DealerDashboard() {
           mediaFileName:d?.mediaFileName??null,
           mediaFileType:d?.mediaFileType??null,
           dailyData:d?.dailyEntries?.length ? JSON.stringify(d.dailyEntries) : null,
+          actualBudget: budgetPayload(actualBudgets[a.id]),   // [BTL-2026-12-12]
         };
       });
       const resp = await fetch(`${API_BASE}/api/proposals/${selected.id}/actuals`, {
@@ -708,7 +703,7 @@ export default function DealerDashboard() {
       )}
 
       {/* MediaViewer */}
-      {mediaViewer && <MediaViewer {...mediaViewer} onClose={() => setMediaViewer(null)}/>}
+      {mediaViewer && (() => { const list = mediaViewer.list?.length ? mediaViewer.list : [{ url: mediaViewer.url, name: mediaViewer.name, type: mediaViewer.type }]; return <MediaLightbox items={list} start={Math.max(0, list.findIndex(x => x.url === mediaViewer.url))} onClose={() => setMediaViewer(null)} />; })()}
 
       {/* ── Header ──────────────────────────────────────────────────────────── */}
       <div className="dash-header">
@@ -720,13 +715,15 @@ export default function DealerDashboard() {
           </p>
         </div>
         <div style={{ display:"flex", gap:8, flexWrap:"wrap" }}>
-          <button onClick={handleDownloadReport} disabled={proposals.length === 0}
-            style={{ background:"#1e3a5f", color:"#fff", border:"none", borderRadius:8,
-              padding:"10px 18px", fontSize:13, fontWeight:700, cursor:proposals.length===0?"not-allowed":"pointer",
-              opacity:proposals.length===0?0.5:1 }}
-            title={proposals.length===0?"No proposals to export yet":"Download all your proposals as Excel"}>
-            ⬇ Download Report
-          </button>
+          {/* [BTL-2026-12-15] same report format as the staff dashboards; uses the filters on screen */}
+          <DownloadReportButton
+            filename={`BTL_${isStaff ? `My_Dealers_${role}` : (proposals[0]?.dealerName || "Dealer")}`}
+            title={`BTL Proposals — ${isStaff ? `My Dealers (${role})` : (proposals[0]?.dealerName || "Dealer")}`}
+            subtitle={`${filtered.length} proposals`}
+            columns={proposalExportColumns}
+            rows={proposalExportRows(filtered)}
+            label="⬇ Download Report"
+          />
           <button className="dash-add-btn" onClick={() => navigate(newPath)}>+ New Proposal</button>
         </div>
       </div>
@@ -1009,6 +1006,13 @@ export default function DealerDashboard() {
         <KpiCard label="🎯 Retail Target" value={String(stats.retail)} color="#7c3aed" hint="Total retail target across all proposals"/>
         <KpiCard label="₹ Total Budget"  value={inrCompact(stats.budget)} color="#0369a1" hint="Total budget across all proposals"/>
       </div>
+      {/* [BTL-2026-12-12] status tracker (same statuses as Admin) + missing-details popup */}
+      {/* [BTL-2026-12-15] counts across ALL months (post-activity of last month is done this month);
+          clicking a card shows that list for all months */}
+      <RoleStatusBoard stage={stage} proposals={proposals}
+        onStage={(s) => { setStage(s); if (s) { setMonthFilter("All"); setYearFilter("All"); } }}/>
+      {missingPopup && <MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={() => setMissingPopup(null)}
+        onSave={async () => { await saveActuals({ skipCheck: true }); setMissingPopup(null); }}/>}
 
       {/* ── Proposals Table ──────────────────────────────────────────────────── */}
       <div className="dash-section">
@@ -1076,7 +1080,7 @@ export default function DealerDashboard() {
                     <td>{p.totalRetailTarget}</td>
                     <td>
                       <StatusPill status={p.status}/>
-                      {p.status==="NeedsRevision"&&(
+                      {canEdit(p)&&(
                         <button onClick={e=>{e.stopPropagation();navigate(editPath(p.id));}}
                           style={{ display:"block",marginTop:4,background:"#f59e0b",color:"#fff",
                             border:"none",borderRadius:5,padding:"2px 8px",fontSize:10,fontWeight:700,cursor:"pointer" }}>
@@ -1121,6 +1125,11 @@ export default function DealerDashboard() {
                 </div>
               </div>
               <StatusPill status={selected.status}/>
+              {selected.status==="Pending"&&canEdit(selected)&&(
+                <button onClick={() => navigate(editPath(selected.id))}
+                  title="Correct a mistake before the Checker forwards it to the Final Approver"
+                  style={{ background: "#f59e0b", color: "#fff", border: "none", borderRadius: 7, padding: "6px 14px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>✏ Edit</button>
+              )}
               <button onClick={closeModal} style={{ background:"rgba(255,255,255,0.12)",border:"none",color:"#fff",
                 borderRadius:8,width:32,height:32,display:"flex",alignItems:"center",justifyContent:"center",
                 cursor:"pointer",fontSize:16 }}>✕</button>
@@ -1242,9 +1251,7 @@ export default function DealerDashboard() {
                           <td style={{ padding:"7px 6px",textAlign:"center",fontSize:11,color:"#7c3aed" }}>{cpl>0?`₹${cpl.toLocaleString("en-IN")}`:"—"}</td>
                           </>); })()}
                           <td style={{ padding:"7px 6px",textAlign:"center" }}>
-                            {(a.mediaFiles??[]).length > 0
-                              ? <span style={{ fontSize:11,color:"#16a34a",fontWeight:700 }}>📸 {(a.mediaFiles??[]).length}</span>
-                              : <span style={{ color:"#e2e8f0",fontSize:11 }}>—</span>}
+                            <MediaStack size={40} items={toGallery(a.mediaFiles??[])}/>
                           </td>
                           {selected.status==="Approved"&&(
                             <td style={{ padding:"8px 10px",textAlign:"center" }}>
@@ -1305,10 +1312,30 @@ export default function DealerDashboard() {
                             onChange={(e)=>{ const v=e.target.value; if (outOfRange(v)) { showToast(`Actual dates must be within ${range.label}.`,false); return; } if (v&&d.actualStartDate&&v<d.actualStartDate) { showToast("Actual End cannot be before Actual Start.",false); return; } setActualField(a.id,"actualEndDate",v); rebuildDailyEntries(a.id,d.actualStartDate,v); }}
                             style={{ border:`1px solid ${outOfRange(d.actualEndDate)?"#dc2626":"#bbf7d0"}`,borderRadius:6,padding:"6px 9px",fontSize:12,outline:"none",background:"#fff" }}/>
                         </div>
+                        {/* [BTL-2026-12-15] Forfeit (dealer / team); undo is Admin-only on the Approver page */}
+                        <ForfeitControl activity={a}
+                          onForfeit={async (reason) => {
+                            const r = await fetch(`${API_BASE}/api/proposals/${selected!.id}/activities/${a.id}/forfeit`, {
+                              method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${dealerJwt()}` },
+                              body: JSON.stringify({ reason }) });
+                            if (!r.ok) throw new Error(await readApiError(r));
+                            const u: ProposalResponse = await r.json();
+                            setProposals((prev) => prev.map((p) => (p.id === u.id ? u : p))); setSelected(u);
+                            showToast(`"${a.activityType}" forfeited.`, true);
+                          }}/>
+                        <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget || 0) + (a.additionalBudget || 0)}
+                          onChange={(v) => setActualBudgets((prev) => ({ ...prev, [a.id]: v }))}/>
                         <div style={{ fontSize:10,color:"#6b7280",alignSelf:"center",lineHeight:1.4 }}>Allowed:<br/><strong style={{ color:"#166534" }}>{range.label}</strong></div>
                         {(a.actualStartDate||a.actualEndDate)&&(
                           <div style={{ fontSize:11,color:"#166534",fontWeight:600 }}>✓ {fmtDate(a.actualStartDate)} → {fmtDate(a.actualEndDate)}</div>
                         )}
+                        {/* [BTL-2026-12-10] post-activity approval status (RSM decision) */}
+                        {(()=>{ const s=activityPaApproval(a,activityPostDone(a)); const d=paDetail(a);
+                          return <div style={{ display:"flex",alignItems:"center",gap:6 }}>
+                            <span style={{ fontSize:10,color:"#6b7280",fontWeight:700,textTransform:"uppercase" }}>Approval</span>
+                            <PaBadge status={s} title={`${PA_LABEL[s]}${d?` ${d}`:""}`}/>
+                            {s==="Rejected"&&(a as any).cnRsmDecisionNote&&<span style={{ fontSize:11,color:"#991b1b" }}>{String((a as any).cnRsmDecisionNote)}</span>}
+                          </div>; })()}
 
                         <div style={{ display:"flex",gap:7,marginLeft:"auto",flexWrap:"wrap",alignItems:"center" }}>
                           <button onClick={()=>toggleActualsPanel(a.id,"photos")}
@@ -1343,7 +1370,7 @@ export default function DealerDashboard() {
                             <span style={{ fontSize:9,opacity:0.7 }}>{openActualsPanel[a.id]==="history"?"▲":"▼"}</span>
                           </button>
                           <div style={{ width:"1px",height:24,background:"#d1d5db",margin:"0 2px" }}/>
-                          <button onClick={saveActuals} disabled={actualsLoading}
+                          <button onClick={() => saveActuals()} disabled={actualsLoading}
                             style={{ background:"#16a34a",color:"#fff",border:"none",
                               padding:"5px 16px",borderRadius:7,fontWeight:700,
                               fontSize:12,cursor:actualsLoading?"not-allowed":"pointer",
@@ -1386,7 +1413,7 @@ export default function DealerDashboard() {
                                 const uploadTime=new Date(m.capturedAt).toLocaleString("en-IN",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:true});
                                 return (
                                   <div key={m.id} style={{ display:"flex",alignItems:"center",gap:8,background:"#f0fdf4",border:"1px solid #bbf7d0",borderRadius:7,padding:"6px 10px" }}>
-                                    <div style={{ width:38,height:38,flexShrink:0,borderRadius:5,overflow:"hidden",background:"#dcfce7",border:"1px solid #bbf7d0",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})}>
+                                    <div style={{ width:38,height:38,flexShrink:0,borderRadius:5,overflow:"hidden",background:"#dcfce7",border:"1px solid #bbf7d0",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(d.proofMedia)})}>
                                       {isImage(m.fileType)?<img src={url} alt={m.fileName} style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:isVideo(m.fileType)?<video src={url} muted style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:<span style={{ fontSize:20 }}>{mediaIcon(m.fileType)}</span>}
                                     </div>
                                     <div style={{ flex:1,minWidth:0 }}>
@@ -1394,7 +1421,7 @@ export default function DealerDashboard() {
                                       <div style={{ fontSize:10,color:"#6b7280",marginTop:1 }}>🕐 {uploadTime}{m.latitude!=null&&m.longitude!=null&&<a href={mapsUrl(m.latitude!,m.longitude!)} target="_blank" rel="noreferrer" onClick={(e)=>e.stopPropagation()} style={{ marginLeft:8,color:"#16a34a",textDecoration:"none",fontWeight:600,fontSize:10 }}>📍 GPS</a>}{(m.latitude==null||m.longitude==null)&&<span style={{ marginLeft:8,color:"#9ca3af",fontSize:10 }}>No GPS</span>}</div>
                                     </div>
                                     <div style={{ display:"flex",gap:5,flexShrink:0 }}>
-                                      <button type="button" onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})} style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>View</button>
+                                      <button type="button" onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(d.proofMedia)})} style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>View</button>
                                       <button type="button" onClick={()=>removeProof(a.id,m.id)} style={{ background:"#fee2e2",border:"none",color:"#991b1b",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>✕</button>
                                     </div>
                                   </div>
@@ -1459,6 +1486,7 @@ export default function DealerDashboard() {
                           onChange={(date,key,v)=>setDailyField(a.id,date,key,v)}
                           onDateUpload={(date,files)=>handleDateWiseUpload(a.id,date,files)}
                           onViewMedia={setMediaViewer}
+                          activityName={a.activityType}
                         />
                       )}
 

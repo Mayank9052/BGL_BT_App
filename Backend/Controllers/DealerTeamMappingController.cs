@@ -476,11 +476,15 @@ public class DealerTeamMappingController : ControllerBase
             .Select(u => new { u.DisplayName, u.Email, u.IsActive })
             .ToListAsync();
         var activeNames = staff.Where(s => s.IsActive).Select(s => DealerNameMatcher.Normalize(s.DisplayName)).ToHashSet();
+        // [BTL-2026-11-30] a duplicate (inactive) login must not block its ACTIVE twin with the same e-mail
+        var activeEmails = staff.Where(s => s.IsActive && !string.IsNullOrWhiteSpace(s.Email))
+                                .Select(s => s.Email.Trim().ToLowerInvariant()).ToHashSet();
 
         bool Inactive(string? name, string? emails)
         {
             foreach (var e in (emails ?? "").Split(',', ';').Select(x => x.Trim()).Where(x => x.Length > 0))
-                if (staff.Any(s => !s.IsActive && string.Equals(s.Email, e, StringComparison.OrdinalIgnoreCase))) return true;
+                if (!activeEmails.Contains(e.ToLowerInvariant()) &&
+                    staff.Any(s => !s.IsActive && string.Equals(s.Email, e, StringComparison.OrdinalIgnoreCase))) return true;
             var k = DealerNameMatcher.Normalize(name);
             return k.Length > 0 && !activeNames.Contains(k) &&
                    staff.Any(s => !s.IsActive && DealerNameMatcher.Normalize(s.DisplayName) == k);

@@ -1,6 +1,7 @@
 ﻿using System.Security.Claims;
 using BGL_BT_App.Backend.Data;
 using BGL_BT_App.Backend.DTOs;
+using BGL_BT_App.Backend.Helpers;   // [BTL-2026-12-12] CnReportBuilder for the missing-details check
 using BGL_BT_App.Backend.Models;
 using BGL_BT_App.Backend.Services;
 using Microsoft.AspNetCore.Authorization;
@@ -230,6 +231,7 @@ public class ProposalsController : ControllerBase
             .Include(p => p.Activities)
                 .ThenInclude(a => a.MediaFiles)
             .OrderByDescending(p => p.CreatedAt)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf: no Proposal×Activity×Media row explosion
             .AsNoTracking()
             .ToListAsync();
 
@@ -245,6 +247,7 @@ public class ProposalsController : ControllerBase
         var proposals = await _db.Proposals
             .Include(p => p.Activities)
                 .ThenInclude(a => a.MediaFiles)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf
             .Where(p => p.SubmittedBy == email)
             .OrderByDescending(p => p.CreatedAt)
             .AsNoTracking()
@@ -264,6 +267,7 @@ public class ProposalsController : ControllerBase
         var proposals = await _db.Proposals
             .Include(p => p.Activities)
                 .ThenInclude(a => a.MediaFiles)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf
             .Where(p => p.DealerName == name)
             .OrderByDescending(p => p.CreatedAt)
             .AsNoTracking()
@@ -325,8 +329,19 @@ public class ProposalsController : ControllerBase
             dto.CheckerRemarks.StartsWith("[Budget Addition Request from Dealer]",
                 StringComparison.OrdinalIgnoreCase);
 
-        if ((proposal.Status is "Approved" or "Rejected") && !isBudgetAdditionEdit)
+        // [BTL-2026-12-15] Admin (Users.Role = "Admin") may edit ANY proposal — any month, any status.
+        var editorEmail = CurrentUserEmail();
+        var isAdminEditor = !int.TryParse(User.FindFirstValue("sub"), out _) &&
+            await _db.Users.AsNoTracking().AnyAsync(u => u.Email == editorEmail && u.Role == "Admin");
+
+        if ((proposal.Status is "Approved" or "Rejected") && !isBudgetAdditionEdit && !isAdminEditor)
             return Conflict(new { message = $"This proposal was already {proposal.Status} and cannot be modified." });
+
+        // [BTL-2026-11-30] Maker edit (Dealer / RSM / TSM / ZSM / Commando local login):
+        // allowed while the proposal is Pending and NOT yet forwarded to the Final Approver, or when it
+        // was sent back (NeedsRevision) — only for a proposal of their own dealer / team.
+        var makerErr = await MakerEditErrorAsync(proposal);
+        if (makerErr is not null) return makerErr;
 
         if (dto.Activities is null || dto.Activities.Count == 0)
             return BadRequest(new { message = "At least one activity is required." });
@@ -683,11 +698,15 @@ public class ProposalsController : ControllerBase
         if (proposal.Status != "Approved")
             return BadRequest(new { message = "Actuals can only be added after approval." });
 
+        // [BTL-2026-12-02] post-activity complete BEFORE this save? (mail only on the first completion)
+        var wasPostDone = IsPostActivityDone(proposal);
+
         // Dealer caller → must own this proposal
         var sub = User.FindFirstValue("sub");
+        Models.User? caller = null;
         if (int.TryParse(sub, out var userId))
         {
-            var caller = await _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
+            caller = await _db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == userId);
             if (caller is not null && string.Equals(caller.Role, "Dealer", StringComparison.OrdinalIgnoreCase))
             {
                 var mapping = await DealerNameMatcher.FindMappingAsync(_db, caller.DealerName);
@@ -726,10 +745,69 @@ public class ProposalsController : ControllerBase
             if (dto.MediaFileUrl  != null) activity.MediaFileUrl  = dto.MediaFileUrl;
             if (dto.MediaFileName != null) activity.MediaFileName = dto.MediaFileName;
             if (dto.MediaFileType != null) activity.MediaFileType = dto.MediaFileType;
-            if (dto.DailyData     != null) activity.DailyData     = dto.DailyData;
+            // [BTL-2026-12-12] actual expense; 0 clears it
+            if (dto.ActualBudget.HasValue)
+            {
+                if (dto.ActualBudget.Value < 0)
+                    return BadRequest(new { message = $"\"{activity.ActivityType}\": Actual Budget cannot be negative." });
+                activity.ActualBudget = dto.ActualBudget.Value == 0 ? null : Math.Round(dto.ActualBudget.Value, 2);
+            }
+            if (dto.DailyData     != null)
+            {
+                // [BTL-2026-12-10] never lose saved days: merge by date instead of replacing.
+                // Incoming days win; saved days that are MISSING from the incoming list and have
+                // figures are kept (an old/cached page or a changed Actual Start can't wipe them).
+                var (mergedDaily, keptDays, dataMin, dataMax) = MergeDailyData(activity.DailyData, dto.DailyData);
+                activity.DailyData = mergedDaily;
+                if (keptDays > 0)
+                {
+                    _logger.LogWarning("UpdateActuals {Token}/{Activity}: kept {Kept} saved day(s) missing from the incoming DailyData",
+                        proposal.TokenNumber, activity.ActivityType, keptDays);
+                    // Actual dates must cover every day that has data
+                    if (activity.ActualStartDate.HasValue && dataMin.HasValue && dataMin.Value < activity.ActualStartDate.Value)
+                        activity.ActualStartDate = dataMin;
+                    if (activity.ActualEndDate.HasValue && dataMax.HasValue && dataMax.Value > activity.ActualEndDate.Value)
+                        activity.ActualEndDate = dataMax;
+                }
+            }
         }
 
         await _db.SaveChangesAsync();
+
+        // [BTL-2026-12-12] Saved with missing details → mail dealer + RSM/TSM/Commando + Checker (max once a day)
+        await QueueMissingInfoMailAsync(proposal, caller);
+
+        // [BTL-2026-12-02] Post-activity just became complete → mail Checker + ApproverEmail2,
+        // Cc / Reply-To the login user who submitted it. Background: a mail failure never blocks the save.
+        if (!wasPostDone && IsPostActivityDone(proposal))
+        {
+            var actorEmail = !string.IsNullOrWhiteSpace(caller?.Email) ? caller!.Email : CurrentUserEmail();
+            var actorName  = !string.IsNullOrWhiteSpace(caller?.DisplayName) ? caller!.DisplayName
+                           : User.FindFirstValue("name") ?? actorEmail;
+            if (caller is not null && string.Equals(caller.Role, "Dealer", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrWhiteSpace(caller.DealerName) && !actorName.Contains(caller.DealerName, StringComparison.OrdinalIgnoreCase))
+                actorName = $"{actorName} ({caller.DealerName})";
+            var graphToken = GraphToken();
+            var proposalId = proposal.Id;
+
+            _ = Task.Run(async () =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var log = scope.ServiceProvider.GetRequiredService<ILogger<ProposalsController>>();
+                try
+                {
+                    var db   = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var mail = scope.ServiceProvider.GetRequiredService<IEmailService>();
+                    var p = await db.Proposals.AsNoTracking()
+                        .Include(x => x.Activities).ThenInclude(a => a.MediaFiles)
+                        .FirstOrDefaultAsync(x => x.Id == proposalId);
+                    if (p is null) return;
+                    var (sent, err) = await mail.SendPostActivitySubmittedMailAsync(p, actorEmail, actorName, graphToken);
+                    if (!sent) log.LogWarning("Post-activity mail not sent for {Token}: {Err}", p.TokenNumber, err);
+                }
+                catch (Exception ex) { log.LogWarning(ex, "Post-activity mail failed for {Id}", proposalId); }
+            });
+        }
 
         _ = Task.Run(async () =>
         {
@@ -827,6 +905,7 @@ public class ProposalsController : ControllerBase
 
         var proposals = await _db.Proposals
             .Include(p => p.Activities).ThenInclude(a => a.MediaFiles)
+            .AsSplitQuery()                                   // [BTL-2026-12-02] perf
             .Where(p => matchedNames.Contains(p.DealerName))
             .OrderByDescending(p => p.CreatedAt)
             .AsNoTracking()
@@ -1143,7 +1222,7 @@ public class ProposalsController : ControllerBase
         bool IsMe(string? name, string? emails) =>
             (email.Length > 0 && !string.IsNullOrWhiteSpace(emails) &&
              emails.Split(',', ';').Any(x => string.Equals(x.Trim(), email, StringComparison.OrdinalIgnoreCase)))
-            || (nameKey.Length > 0 && DealerNameMatcher.Normalize(name) == nameKey);
+            || (nameKey.Length > 0 && DealerNameMatcher.SamePerson(name, staff.DisplayName)); // [BTL-2026-12-15] ignores initials
 
         // (a) dealers mapped to me in Dealer Mapping
         var maps = await _db.Set<DealerTeamMapping>().AsNoTracking().ToListAsync();
@@ -1152,20 +1231,25 @@ public class ProposalsController : ControllerBase
             role.Equals("TSM", StringComparison.OrdinalIgnoreCase)      ? maps.Where(m => IsMe(m.Tsm, m.TsmEmail)) :
             role.Equals("Commando", StringComparison.OrdinalIgnoreCase) ? maps.Where(m => IsMe(m.Commando, m.CommandoEmail)) :
             Enumerable.Empty<DealerTeamMapping>();
-        var dealerKeys = myMaps.Select(m => DealerNameMatcher.Normalize(m.DealerName))
+        var myMapList  = myMaps.ToList();
+        var dealerKeys = myMapList.Select(m => DealerNameMatcher.Normalize(m.DealerName))
                                .Where(k => k.Length > 0).ToHashSet();
+        // [BTL-2026-12-15] also match by dealer code (names differ between ERP and proposals)
+        var dealerCodes = myMapList.Select(m => (m.DealerCode ?? "").Trim())
+                               .Where(c => c.Length > 0).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         // Light projection only — no activities/media yet
         var heads = await _db.Proposals.AsNoTracking()
-            .Select(p => new { p.Id, p.DealerName, p.RsmName, p.TsmName, p.CommandoName, p.SubmittedBy })
+            .Select(p => new { p.Id, p.DealerName, p.DealerCode, p.RsmName, p.TsmName, p.CommandoName, p.SubmittedBy })
             .ToListAsync();
 
         var ids = heads.Where(h =>
                 dealerKeys.Contains(DealerNameMatcher.Normalize(h.DealerName))                                  // (a)
+             || (!string.IsNullOrWhiteSpace(h.DealerCode) && dealerCodes.Contains(h.DealerCode.Trim()))           // (a2) by code
              || (nameKey.Length > 0 && (                                                                         // (b)
-                    (role.Equals("RSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.Normalize(h.RsmName)      == nameKey) ||
-                    (role.Equals("TSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.Normalize(h.TsmName)      == nameKey) ||
-                    (role.Equals("Commando", StringComparison.OrdinalIgnoreCase) && DealerNameMatcher.Normalize(h.CommandoName) == nameKey)))
+                    (role.Equals("RSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.SamePerson(h.RsmName,      staff.DisplayName)) ||
+                    (role.Equals("TSM", StringComparison.OrdinalIgnoreCase)      && DealerNameMatcher.SamePerson(h.TsmName,      staff.DisplayName)) ||
+                    (role.Equals("Commando", StringComparison.OrdinalIgnoreCase) && DealerNameMatcher.SamePerson(h.CommandoName, staff.DisplayName))))
              || (email.Length > 0 && string.Equals(h.SubmittedBy, email, StringComparison.OrdinalIgnoreCase))) // (c)
             .Select(h => h.Id)
             .ToList();
@@ -1239,6 +1323,277 @@ public class ProposalsController : ControllerBase
     // ─────────────────────────────────────────────────────────────────────────
     // HELPERS
     // ─────────────────────────────────────────────────────────────────────────
+
+    // [BTL-2026-11-30] null = edit allowed. Azure (staff) users are unchanged — only local logins are checked.
+    private async Task<ActionResult?> MakerEditErrorAsync(Proposal p)
+    {
+        if (!int.TryParse(User.FindFirstValue("sub"), out var uid)) return null;       // Azure login → existing rules
+        var u = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == uid);
+        if (u is null) return Unauthorized();
+        var role = (u.Role ?? "").Trim();
+        var isDealer = role.Equals("Dealer", StringComparison.OrdinalIgnoreCase);
+        var isStaff  = new[] { "RSM", "TSM", "ZSM", "Commando" }.Contains(role, StringComparer.OrdinalIgnoreCase);
+        if (!isDealer && !isStaff) return null;
+
+        // [BTL-2026-12-12] makers may edit until the FINAL decision (also after it is forwarded)
+        if (p.Status is not ("Pending" or "NeedsRevision"))
+            return Conflict(new { message = $"This proposal is {p.Status} and cannot be edited." });
+
+        return await OwnsAsync(u, p) ? null : StatusCode(403, new { message = "You can edit only proposals of your own dealer / team." });
+    }
+
+    // [BTL-2026-12-15] dealer / RSM / TSM / ZSM / Commando "owns" a proposal of their dealer / team
+    private async Task<bool> OwnsAsync(Models.User u, Proposal p)
+    {
+        var role = (u.Role ?? "").Trim();
+        var isDealer = role.Equals("Dealer", StringComparison.OrdinalIgnoreCase);
+        var isStaff  = new[] { "RSM", "TSM", "ZSM", "Commando" }.Contains(role, StringComparer.OrdinalIgnoreCase);
+        var me = (u.Email ?? "").Trim();
+        bool own = string.Equals(p.SubmittedBy, me, StringComparison.OrdinalIgnoreCase);
+        if (!own && isDealer)
+        {
+            var map = await DealerNameMatcher.FindMappingAsync(_db, u.DealerName);
+            own = DealerNameMatcher.SameDealer(u.DealerName, p.DealerName)
+               || (map is not null && DealerNameMatcher.SameDealer(map.DealerName, p.DealerName));
+        }
+        if (!own && isStaff)
+        {
+            var key = DealerNameMatcher.Normalize(u.DisplayName);
+            own = key.Length > 0 && (DealerNameMatcher.Normalize(p.RsmName) == key
+                                  || DealerNameMatcher.Normalize(p.TsmName) == key
+                                  || DealerNameMatcher.Normalize(p.CommandoName) == key);
+            if (!own)
+            {
+                var map = await DealerNameMatcher.FindMappingAsync(_db, p.DealerName);
+                own = map is not null && DealerNameMatcher.TeamEmails(map).Contains(me, StringComparer.OrdinalIgnoreCase);
+            }
+        }
+        return own;
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [BTL-2026-12-15] POST-ACTIVITY FORFEIT
+    // POST   /api/proposals/{id}/activities/{activityId}/forfeit  { reason }  → Admin / Checker, or the
+    //        dealer / RSM / TSM / ZSM / Commando of that dealer. Approved proposals only; not after the
+    //        CN has gone to Accounts.  DELETE (undo) → Admin / Manager only.
+    // ═══════════════════════════════════════════════════════════════════════════
+    public record ForfeitDto(string? Reason);
+
+    [HttpPost("{id:guid}/activities/{activityId:guid}/forfeit")]
+    public async Task<ActionResult<ProposalResponseDto>> Forfeit(Guid id, Guid activityId, [FromBody] ForfeitDto dto)
+    {
+        var reason = (dto?.Reason ?? "").Trim();
+        if (reason.Length < 5) return BadRequest(new { message = "Please give a reason for forfeiting (at least 5 characters)." });
+        if (reason.Length > 500) reason = reason[..500];
+
+        var p = await _db.Proposals.Include(x => x.Activities).ThenInclude(a => a.MediaFiles).FirstOrDefaultAsync(x => x.Id == id);
+        if (p is null) return NotFound();
+        var a = p.Activities.FirstOrDefault(x => x.Id == activityId);
+        if (a is null) return NotFound(new { message = "Activity not found." });
+        if (p.Status != "Approved") return Conflict(new { message = "Only activities of an approved proposal can be forfeited." });
+        if (a.CnStatus is CnStatus.SentToAccounts or CnStatus.CnProcessed or CnStatus.CnPending or CnStatus.CnCleared)
+            return Conflict(new { message = "The credit note is already with Accounts — this activity can no longer be forfeited." });
+
+        var (ok, actor, _) = await ForfeitActorAsync(p);
+        if (!ok) return StatusCode(403, new { message = "You can forfeit only activities of your own dealer / team." });
+
+        a.Forfeited = true; a.ForfeitReason = reason; a.ForfeitedBy = actor; a.ForfeitedAt = DateTimeOffset.UtcNow;
+        await _db.SaveChangesAsync();
+        _logger.LogInformation("Post-activity forfeited: {Token}/{Activity} by {Actor} — {Reason}", p.TokenNumber, a.ActivityType, actor, reason);
+        return Ok(ToResponse(p));
+    }
+
+    [HttpDelete("{id:guid}/activities/{activityId:guid}/forfeit")]
+    public async Task<ActionResult<ProposalResponseDto>> UndoForfeit(Guid id, Guid activityId)
+    {
+        var p = await _db.Proposals.Include(x => x.Activities).ThenInclude(a => a.MediaFiles).FirstOrDefaultAsync(x => x.Id == id);
+        if (p is null) return NotFound();
+        var a = p.Activities.FirstOrDefault(x => x.Id == activityId);
+        if (a is null) return NotFound(new { message = "Activity not found." });
+        var (_, actor, isAdmin) = await ForfeitActorAsync(p);
+        if (!isAdmin) return StatusCode(403, new { message = "Only Admin can undo a forfeit." });
+        a.Forfeited = false; a.ForfeitReason = null; a.ForfeitedBy = null; a.ForfeitedAt = null;
+        await _db.SaveChangesAsync();
+        _logger.LogInformation("Post-activity forfeit undone: {Token}/{Activity} by {Actor}", p.TokenNumber, a.ActivityType, actor);
+        return Ok(ToResponse(p));
+    }
+
+    private async Task<(bool Ok, string Actor, bool IsAdmin)> ForfeitActorAsync(Proposal p)
+    {
+        if (int.TryParse(User.FindFirstValue("sub"), out var uid))            // dealer / staff local login
+        {
+            var u = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Id == uid);
+            if (u is null) return (false, "", false);
+            var name = string.IsNullOrWhiteSpace(u.DisplayName) ? u.Email : $"{u.DisplayName} ({u.Email})";
+            return (await OwnsAsync(u, p), name, false);
+        }
+        var email = CurrentUserEmail();                                        // Microsoft login
+        var me = await _db.Users.AsNoTracking().FirstOrDefaultAsync(x => x.Email == email);
+        var isAdmin = me is not null && (me.Role == "Admin" || me.Role == "Manager");
+        return (isAdmin, email, isAdmin);
+    }
+
+    // [BTL-2026-12-08] Post-activity "Submitted" = approved proposal where EVERY activity has
+    // Actual Start + Actual End dates AND at least one non-zero daily figure (rows of 0s don't count).
+    // Same rule as the Approver page KPI cards (isPostDone in Approverdashboard.tsx).
+    // [BTL-2026-12-15] forfeited activities count as closed; at least one non-forfeited activity must be done.
+    private static bool IsPostActivityDone(Proposal p) =>
+        p.Status == "Approved" && p.Activities.Any(a => !a.Forfeited) &&
+        p.Activities.All(a => a.Forfeited || (a.ActualStartDate.HasValue && a.ActualEndDate.HasValue && HasDailyFigures(a.DailyData)));
+
+    private static readonly HashSet<string> NotActivityData =
+        new(StringComparer.OrdinalIgnoreCase) { "date", "openingStock", "closingStock", "retailMtd" };
+
+    // [BTL-2026-12-10] Merge saved + incoming DailyData by "date" (yyyy-MM-dd).
+    // Returns the merged JSON, how many saved days were kept, and the min/max date that has data.
+    private static (string Json, int Kept, DateOnly? MinData, DateOnly? MaxData) MergeDailyData(string? saved, string incoming)
+    {
+        static string? DateOf(System.Text.Json.Nodes.JsonNode? n)
+        {
+            if (n is System.Text.Json.Nodes.JsonObject o && o["date"] is System.Text.Json.Nodes.JsonValue v &&
+                v.TryGetValue<string>(out var d) && d.Length >= 10) return d[..10];
+            return null;
+        }
+        static bool HasFigures(System.Text.Json.Nodes.JsonNode? n)
+        {
+            if (n is not System.Text.Json.Nodes.JsonObject o) return false;
+            foreach (var kv in o)
+            {
+                if (string.Equals(kv.Key, "date", StringComparison.OrdinalIgnoreCase) || kv.Value is null) continue;
+                if (kv.Value is System.Text.Json.Nodes.JsonValue v)
+                {
+                    if (v.TryGetValue<double>(out var d) && d > 0) return true;
+                    if (v.TryGetValue<string>(out var s) && double.TryParse(s, System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var sd) && sd > 0) return true;
+                }
+            }
+            return false;
+        }
+
+        System.Text.Json.Nodes.JsonArray? inArr, oldArr;
+        try { inArr = System.Text.Json.Nodes.JsonNode.Parse(incoming) as System.Text.Json.Nodes.JsonArray; }
+        catch (System.Text.Json.JsonException) { return (incoming, 0, null, null); }   // not ours to judge — store as sent
+        if (inArr is null || string.IsNullOrWhiteSpace(saved)) return (incoming, 0, null, null);
+        try { oldArr = System.Text.Json.Nodes.JsonNode.Parse(saved) as System.Text.Json.Nodes.JsonArray; }
+        catch (System.Text.Json.JsonException) { return (incoming, 0, null, null); }
+        if (oldArr is null) return (incoming, 0, null, null);
+
+        var incomingDates = new HashSet<string>(inArr.Select(DateOf).Where(d => d is not null).Select(d => d!));
+        var rows = inArr.Where(n => n is not null).Select(n => n!.DeepClone()).ToList();
+        var kept = 0;
+        foreach (var n in oldArr)
+        {
+            var d = DateOf(n);
+            if (d is null || incomingDates.Contains(d) || !HasFigures(n)) continue;
+            rows.Add(n!.DeepClone());
+            kept++;
+        }
+        if (kept == 0) return (incoming, 0, null, null);
+
+        rows = rows.OrderBy(n => DateOf(n) ?? "").ToList();
+        DateOnly? minD = null, maxD = null;
+        foreach (var n in rows.Where(HasFigures))
+            if (DateOnly.TryParseExact(DateOf(n), "yyyy-MM-dd", out var dd))
+            {
+                if (minD is null || dd < minD) minD = dd;
+                if (maxD is null || dd > maxD) maxD = dd;
+            }
+        return (new System.Text.Json.Nodes.JsonArray(rows.ToArray()).ToJsonString(), kept, minD, maxD);
+    }
+
+    // [BTL-2026-12-12] What is missing in an activity's post-activity. null = post-activity not started
+    // (no dates, no uploads, no figures, no budget) → not nagged. Same rules as PostActivityChecks.tsx.
+    internal static List<string>? PostActivityMissing(ProposalActivity a)
+    {
+        if (a.Forfeited) return null;   // [BTL-2026-12-15] forfeited → no reminders
+        var r = CnReportBuilder.Build(new Proposal(), a);
+        var started = a.ActualStartDate.HasValue || a.ActualEndDate.HasValue || r.PhotoCount > 0
+                   || r.VendorInvoiceCount > 0 || HasDailyFigures(a.DailyData) || a.ActualBudget is > 0;
+        if (!started) return null;
+        var m = new List<string>();
+        if (!a.ActualStartDate.HasValue || !a.ActualEndDate.HasValue) m.Add("Actual start / end date");
+        if (r.PhotoCount == 0)         m.Add("Activity photos");
+        if (r.VendorInvoiceCount == 0) m.Add("Vendor invoice");
+        if (r.ActualLeads == 0)        m.Add("Leads (Enquiry / In LMS)");
+        if (r.ActualRetail == 0)       m.Add("Retail");
+        if (a.ActualBudget is not > 0) m.Add("Actual budget (expense incurred)");
+        return m;
+    }
+
+    private async Task QueueMissingInfoMailAsync(Proposal proposal, Models.User? caller)
+    {
+        try
+        {
+            var tz = TimeZoneInfo.FindSystemTimeZoneById(OperatingSystem.IsWindows() ? "India Standard Time" : "Asia/Kolkata");
+            var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, tz).Date);
+            var items = new List<(string Activity, IReadOnlyList<string> Missing)>();
+            var toStamp = new List<ProposalActivity>();
+            foreach (var a in proposal.Activities)
+            {
+                var miss = PostActivityMissing(a);
+                if (miss is null || miss.Count == 0) continue;
+                items.Add((a.ActivityType, miss));
+                var last = a.MissingInfoMailAt.HasValue
+                    ? DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(a.MissingInfoMailAt.Value, tz).Date) : (DateOnly?)null;
+                if (last != today) toStamp.Add(a);
+            }
+            if (items.Count == 0 || toStamp.Count == 0) return;   // nothing missing, or already mailed today
+
+            var map = await DealerNameMatcher.FindMappingAsync(_db, proposal.DealerName);
+            var to  = CnEmailService.Split(proposal.DealerEmail, map?.DealerEmail);
+            var cc  = CnEmailService.Split(map?.RsmEmail, map?.TsmEmail, map?.CommandoEmail, _config["Smtp:ApproverEmail"]);
+            var actorName = !string.IsNullOrWhiteSpace(caller?.DisplayName) ? caller!.DisplayName
+                          : User.FindFirstValue("name") ?? CurrentUserEmail();
+
+            foreach (var a in toStamp) a.MissingInfoMailAt = DateTimeOffset.UtcNow;   // stamp first: no double mails
+            await _db.SaveChangesAsync();
+
+            var proposalId = proposal.Id;
+            _ = Task.Run(async () =>
+            {
+                using var scope = _scopeFactory.CreateScope();
+                var log = scope.ServiceProvider.GetRequiredService<ILogger<ProposalsController>>();
+                try
+                {
+                    var db   = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+                    var mail = scope.ServiceProvider.GetRequiredService<IEmailService>();
+                    var p = await db.Proposals.AsNoTracking().Include(x => x.Activities).ThenInclude(x => x.MediaFiles)
+                        .FirstOrDefaultAsync(x => x.Id == proposalId);
+                    if (p is null) return;
+                    var (sent, err) = await mail.SendPostActivityMissingInfoMailAsync(p, items, to, cc, actorName);
+                    if (!sent) log.LogWarning("Missing-info mail not sent for {Token}: {Err}", p.TokenNumber, err);
+                }
+                catch (Exception ex) { log.LogWarning(ex, "Missing-info mail failed for {Id}", proposalId); }
+            });
+        }
+        catch (Exception ex) { _logger.LogWarning(ex, "Missing-info check failed for {Token}", proposal.TokenNumber); }
+    }
+
+    private static bool HasDailyFigures(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return false;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Array) return false;
+            foreach (var e in doc.RootElement.EnumerateArray())
+            {
+                if (e.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                foreach (var prop in e.EnumerateObject())
+                {
+                    if (NotActivityData.Contains(prop.Name)) continue;
+                    var v = prop.Value;
+                    if (v.ValueKind == System.Text.Json.JsonValueKind.Number && v.TryGetDouble(out var d) && d > 0) return true;
+                    if (v.ValueKind == System.Text.Json.JsonValueKind.String &&
+                        double.TryParse(v.GetString(), System.Globalization.NumberStyles.Float,
+                            System.Globalization.CultureInfo.InvariantCulture, out var s) && s > 0) return true;
+                }
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        return false;
+    }
+
     private string CurrentUserEmail() =>
         User.FindFirstValue("preferred_username")
         ?? User.FindFirstValue("email")                 // ← local-login JWT (RSM/TSM/Commando/Dealer)
@@ -1386,7 +1741,11 @@ public class ProposalsController : ControllerBase
             a.MediaFiles.Select(m => new ActivityMediaDto(
                 m.Id, m.FileUrl, m.FileName, m.FileType,
                 m.CapturedAt, m.Latitude, m.Longitude, m.LocationAccuracyMeters)).ToList(),
-            a.DailyData
+            a.DailyData,
+            a.CnStatus.ToString(),                 // [BTL-2026-12-10] post-activity approval status
+            a.CnRsmDecidedAt, a.CnRsmDecidedByEmail, a.CnRsmDecisionNote,
+            a.ActualBudget, a.CnInvoiceAmount,     // [BTL-2026-12-12]
+            a.Forfeited, a.ForfeitReason, a.ForfeitedBy, a.ForfeitedAt   // [BTL-2026-12-15]
         )).ToList()
     );
 }

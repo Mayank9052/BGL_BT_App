@@ -9,6 +9,8 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.AspNetCore.ResponseCompression;   // [BTL-2026-12-02] gzip / brotli for API JSON
+using System.IO.Compression;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Text;
@@ -177,6 +179,17 @@ builder.Services.Configure<IISServerOptions>(o =>
 
 // ── Core services ─────────────────────────────────────────────────────────────
 builder.Services.AddControllers();
+
+// [BTL-2026-12-02] Compress API responses (the /api/proposals JSON is large).
+// Default MIME list = JSON, JS, CSS, HTML, XML, text — not images / video / SSE.
+builder.Services.AddResponseCompression(o =>
+{
+    o.EnableForHttps = true;
+    o.Providers.Add<BrotliCompressionProvider>();
+    o.Providers.Add<GzipCompressionProvider>();
+});
+builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
+builder.Services.Configure<GzipCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddScoped<IUserService, UserService>();
@@ -226,6 +239,8 @@ builder.Services.AddScoped<IWhatsAppService, WhatsAppService>();
 
 // ── Build ─────────────────────────────────────────────────────────────────────
 var app = builder.Build();
+
+app.UseResponseCompression();   // [BTL-2026-12-02] must run before static files / controllers
 
 app.Use(async (context, next) =>
 {

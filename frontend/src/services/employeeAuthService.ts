@@ -113,3 +113,22 @@ export async function resetStaffPassword(
   if (!res.ok) throw new Error(await res.text().catch(() => "") || `Failed (${res.status})`);
   return res.json();
 }
+// [BTL-2026-11-30] Permanently delete a DUPLICATE staff login (must be Inactive and have an active twin
+// with the same e-mail or name — the server enforces both).
+export async function deleteStaffUser(
+  id: number,
+  instance: IPublicClientApplication,
+): Promise<{ deleted: boolean; id: number; keptId: number }> {
+  const token = await getAccessToken(instance);
+  const res = await fetch(`${API_BASE_URL}/api/employee-auth/${id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let msg = text;
+    try { msg = JSON.parse(text)?.message ?? text; } catch { /* plain text */ }
+    throw new Error(msg || `Delete failed (${res.status})`);
+  }
+  return res.json();
+}

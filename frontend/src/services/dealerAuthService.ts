@@ -36,6 +36,8 @@ export interface BulkPreviewDealer {
   contactPerson: string;
   proposedEmail: string;
   hasRealEmail:  boolean;
+  erpEmail?:     string | null;   // [BTL-2026-12-15]
+  emailInUseBy?: string | null;   // ERP email already belongs to this login → dealer-code login is used
 }
 export interface BulkPreviewResult {
   totalInBapl:     number;
@@ -51,6 +53,7 @@ export interface BulkImportResult {
   defaultPassword: string;
   errors:          string[];
   dealers:         { customerCode: string; customerName: string; city: string; state: string; email: string }[];
+  fallbacks?:      { customerCode: string; customerName: string; erpEmail: string | null; loginEmail: string; usedBy: string }[];
 }
 export interface BulkStatusResult {
   totalDealersInBapl: number;

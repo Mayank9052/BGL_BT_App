@@ -11,6 +11,7 @@ import {
   sendBackProposal, updateProposalActuals, uploadActivityMedia,
   getGraphTokenForBulk,
   forwardProposalToApprover, notifyDealer, addActivityMedia, deleteProposal, sendForwardSummary, // [BTL-2026-10-26]
+  forfeitActivity, undoForfeitActivity,   // [BTL-2026-12-15]
   type ActivityResponse, type ActivityMediaResponse, type ProposalResponse,
 } from "../services/proposalService";
 import {
@@ -20,6 +21,8 @@ import {
 import "./ApproverDashboard.css";
 import { fetchDealerUsers } from "../services/dealerAuthService";
 import CnPanel from "../components/CnPanel";
+import { activityPaApproval, proposalPaApproval, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem, ForfeitControl } from "../components/PostActivityChecks";   // [BTL-2026-12-12]
 import { forwardNow, type ForwardSummaryMailResult } from "../services/forwardSummaryService";   // [BTL-2026-10-27e]
 import ForwardSummaryStatus from "../components/ForwardSummaryStatus";
 import MultiSelectDropdown from "../components/MultiSelectDropdown";   // [BTL-2026-10-26c]
@@ -27,10 +30,51 @@ import { fetchDealerStatus, buildInactiveMatcher } from "../services/dealerStatu
 import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-10-28]
 import CnAttachments from "../components/CnAttachments";
 import CnEmailHistory from "../components/CnEmailHistory";
+import { MediaStack, MediaLightbox, type MediaItem } from "../components/MediaGallery"; // [BTL-2026-12-15]
 
 // ─── Formatters ───────────────────────────────────────────────────────────────
 // [BTL-2026-10-28] no space after ₹ so the amount never splits onto two lines
 const inr     = (v: number) => "₹" + Math.round(v).toLocaleString("en-IN");
+// [BTL-2026-12-08] Post-activity "Submitted" = approved proposal where EVERY activity has
+// Actual Start + Actual End dates AND at least one real (non-zero) daily figure.
+// Dates alone are not enough — rows of 0s were being counted as "Submitted".
+// Same rule as the backend mail trigger (ProposalsController.IsPostActivityDone).
+const NOT_ACTIVITY_DATA = new Set(["date", "openingstock", "closingstock", "retailmtd"]);
+const dailyCache = new Map<string, boolean>();
+const hasDailyFigures = (json: string | null | undefined): boolean => {
+  if (!json) return false;
+  const hit = dailyCache.get(json);
+  if (hit !== undefined) return hit;
+  let ok = false;
+  try {
+    const arr = JSON.parse(json);
+    if (Array.isArray(arr)) ok = arr.some((e) => e && typeof e === "object" &&
+      Object.entries(e).some(([k, v]) => !NOT_ACTIVITY_DATA.has(k.toLowerCase()) &&
+        (typeof v === "number" || typeof v === "string") && Number(v) > 0));
+  } catch { ok = false; }
+  if (dailyCache.size > 5000) dailyCache.clear();
+  dailyCache.set(json, ok);
+  return ok;
+};
+const isActivityPostDone = (a: ProposalResponse["activities"][number]) =>
+  !!a.actualStartDate && !!a.actualEndDate && hasDailyFigures((a as any).dailyData);
+// [BTL-2026-12-15] forfeited activities count as closed; at least one non-forfeited activity must be done
+const isPostDone = (p: ProposalResponse) =>
+  p.status === "Approved" && (p.activities ?? []).some((a: any) => !a.forfeited) &&
+  p.activities.every((a: any) => a.forfeited || isActivityPostDone(a));
+// [BTL-2026-12-10] post-activity APPROVAL (RSM decision in the CN workflow), whole proposal
+const proposalPa = (p: ProposalResponse) => p.status !== "Approved" ? "NotSubmitted" as const
+  : proposalPaApproval((p.activities ?? []).map((a) => activityPaApproval(a, isActivityPostDone(a))));
+// [BTL-2026-12-15] Year of a proposal: saved Year, else from the token (BG-YYYYMM-…), else the submit date.
+// Some old proposals have an empty Year (e.g. BG-202610-6336) and vanished under every Year filter.
+const propYear = (p: ProposalResponse): string => {
+  const y = String((p as any).year ?? "").trim();
+  if (y) return y;
+  const m = /^BG-(\d{4})\d{2}-/i.exec(p.tokenNumber ?? "");
+  if (m) return m[1];
+  return p.createdAt ? String(new Date(p.createdAt).getFullYear()) : "";
+};
+const PA_OPTIONS = [PA_LABEL.Approved, PA_LABEL.Pending, PA_LABEL.Rejected, PA_LABEL.NotSubmitted, PA_LABEL.Forfeited];
 const num     = (v: string | number) => { const n = parseFloat(String(v)); return Number.isFinite(n) ? n : 0; };
 const fmtDate = (iso: string | null | undefined) => {
   if (!iso) return "—";
@@ -86,6 +130,10 @@ function captureGeo(): Promise<{ lat: number; lng: number } | null> {
   });
 }
 const mapsUrl = (lat: number, lng: number) => `https://maps.google.com/?q=${lat},${lng}`;
+// [BTL-2026-12-15] list helper for the media gallery (prev/next)
+const toGallery = (arr: Array<{fileUrl:string;fileName:string;fileType:string|null}>): MediaItem[] =>
+  arr.map((m) => ({ url: m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`, name: m.fileName, type: m.fileType }));
+
 
 // ─── Media helpers ────────────────────────────────────────────────────────────
 function mediaIcon(t: string | null) {
@@ -155,31 +203,9 @@ function MediaViewer({ url, name, type, onClose }: { url:string; name:string; ty
 }
 
 function ActivityMediaStrip({ activity }: { activity: ActivityResponse }) {
-  const [viewer, setViewer] = useState<{url:string;name:string;type:string|null}|null>(null);
-  const all = collectMedia(activity);
-  if (all.length === 0) return <span style={{ color:"#cbd5e1",fontSize:11 }}>—</span>;
-  return (
-    <>
-      {viewer && <MediaViewer {...viewer} onClose={()=>setViewer(null)}/>}
-      <div style={{ display:"flex",flexWrap:"wrap",gap:4 }}>
-        {all.map((m) => (
-          <button key={m.id} type="button" onClick={()=>setViewer(m)} title={m.name}
-            style={{ display:"flex",alignItems:"center",gap:4,
-              background:isImage(m.type)?"transparent":"#f1f5f9",
-              border:"1px solid #e2e8f0",borderRadius:5,
-              padding:isImage(m.type)?"2px":"3px 7px",cursor:"pointer",
-              fontSize:11,color:"#1e3a5f",fontWeight:500,overflow:"hidden" }}>
-            {isImage(m.type)
-              ? <img src={m.url} alt={m.name} style={{ width:36,height:36,objectFit:"cover",borderRadius:3 }}/>
-              : <><span style={{ fontSize:18 }}>{mediaIcon(m.type)}</span>
-                  <span style={{ overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap",maxWidth:100 }}>{m.name}</span></>}
-          </button>
-        ))}
-      </div>
-    </>
-  );
+  // [BTL-2026-12-15] one thumbnail + "+N"; click opens gallery with prev/next
+  return <MediaStack items={collectMedia(activity)}/>;
 }
-
 // ═══════════════════════════════════════════════════════════════════════════════
 // INTERFACES
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -351,9 +377,15 @@ export default function ApproverDashboard() {
   // ── State ──────────────────────────────────────────────────────────────────
   const [proposals,        setProposals]        = useState<ProposalResponse[]>([]);
   const [selected,         setSelected]         = useState<ProposalResponse|null>(null);
+  // [BTL-2026-12-12] Actual Budget inputs + missing-details popup
+  const [actualBudgets, setActualBudgets] = useState<Record<string,string>>({});
+  const [missingPopup, setMissingPopup] = useState<MissingItem[]|null>(null);
+  useEffect(()=>{ setActualBudgets(selected ? budgetsFrom(selected.activities) : {}); },[selected]);
   const [editData,         setEditData]         = useState<EditableProposal|null>(null);
   const [isEditing,        setIsEditing]        = useState(false);
   const [note,             setNote]             = useState("");
+  // [BTL-2026-12-18] Final Approver may approve a CAC deviation: tick + mandatory reason
+  const [cacOverride,      setCacOverride]      = useState(false);
   const [sendBackNote,     setSendBackNote]     = useState("");
   const [showSendBack,     setShowSendBack]     = useState(false);
   // ── [BTL-2026-10-26c] multi-select filters (empty = All); Month & Year default to the current month ──
@@ -368,7 +400,24 @@ export default function ApproverDashboard() {
   const [bulkDeleting,    setBulkDeleting]    = useState<string | null>(null);
   // single-status view used by the stat cards (click a card = only that status)
   const filterStatus = statusSel.length === 1 ? statusSel[0] : "All";
-  const setFilterStatus = (s: string) => setStatusSel(s === "All" ? [] : [s]);
+  // [BTL-2026-12-02] post-activity view: "" = off, else Submitted / Pending (approved proposals only)
+  const [postSel, setPostSel] = useState<"" | "Submitted" | "Pending">("");
+  // [BTL-2026-12-10] post-activity approval filter (Approved / Approval pending / Rejected / Not submitted)
+  const [paSel, setPaSel] = useState<string[]>([]);
+  // [BTL-2026-12-15] per-column search (row under the table header)
+  const [colQ, setColQ] = useState<Record<string, string>>({});
+  const colQActive = Object.values(colQ).some((v) => v.trim() !== "");
+  const setFilterStatus = (s: string) => { setPostSel(""); setPaSel([]); setStatusSel(s === "All" ? [] : [s]); };
+  const showPost = (v: "Submitted" | "Pending") => {
+    setPaSel([]);
+    if (postSel === v) { setPostSel(""); return; }
+    setPostSel(v); setStatusSel(["Approved"]);
+  };
+  const showPa = (label: string) => {
+    setPostSel("");
+    if (paSel.length === 1 && paSel[0] === label) { setPaSel([]); return; }
+    setPaSel([label]); setStatusSel(["Approved"]);
+  };
   useEffect(() => {
     fetchDealerStatus(instance).then((rows) => setIsDealerInactive(() => buildInactiveMatcher(rows))).catch(() => {});
   }, [instance]);
@@ -394,7 +443,7 @@ export default function ApproverDashboard() {
       ...prev,
       [activityId]: prev[activityId] === panel ? undefined as any : panel
     }));
-  const [mediaViewer,      setMediaViewer]      = useState<{url:string;name:string;type:string}|null>(null);
+  const [mediaViewer,      setMediaViewer]      = useState<{url:string;name:string;type:string;list?:MediaItem[]}|null>(null);
   const [, setActivityMasterList] = useState<ActivityType[]>([]);
   const [activityGroups,     setActivityGroups]     = useState<ActivityGroup[]>([]);
   // Bulk approve
@@ -454,6 +503,15 @@ export default function ApproverDashboard() {
   },[selected]);
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    // [BTL-2026-12-15] links from the Dashboard: ?open=<proposal id or token> opens it, ?search=<text> searches all months
+    const openParam = params.get("open"), searchParam = params.get("search");
+    if ((openParam || searchParam) && proposals.length > 0) {
+      if (searchParam) setSearch(searchParam);
+      const hit = openParam ? proposals.find((p) => p.id === openParam || p.tokenNumber === openParam) : undefined;
+      if (hit) { setSearch(hit.tokenNumber ?? ""); openModal(hit); }
+      window.history.replaceState({}, "", window.location.pathname);
+      return;
+    }
     const highlightParam = params.get("highlight");
     if (highlightParam && proposals.length > 0) {
       const ids = highlightParam.split(",").filter(Boolean);
@@ -468,15 +526,19 @@ export default function ApproverDashboard() {
 
   // ── Computed ───────────────────────────────────────────────────────────────
   const months   = useMemo(()=>{ const s=new Set(proposals.map(p=>p.month).filter(Boolean)); s.add(MONTHS[new Date().getMonth()]); return MONTHS.filter(m=>s.has(m)); },[proposals]);
-  const years    = useMemo(()=>Array.from(new Set([...proposals.map(p=>String((p as any).year ?? "")).filter(Boolean), String(CURRENT_YEAR)])).sort(),[proposals]);
+  const years    = useMemo(()=>Array.from(new Set([...proposals.map(propYear).filter(Boolean), String(CURRENT_YEAR)])).sort(),[proposals]);
   const statesList = useMemo(
     () => ["All", ...Array.from(new Set(proposals.map((p) => p.state).filter(Boolean))).sort()],
     [proposals]
   );
-  const filtered = useMemo(()=>proposals.filter((p)=>{
-    if (statusSel.length && !statusSel.includes(p.status)) return false;
-    if (monthSel.length  && !monthSel.includes(p.month)) return false;
-    if (yearSel.length   && !yearSel.includes(String((p as any).year ?? ""))) return false;
+  // [BTL-2026-12-02] every filter EXCEPT Status — the KPI cards count from this, so they
+  // follow Month / Year / State / Dealer Status / search / dates (each card is itself a status).
+  // [BTL-2026-12-15] typing in Search (or the Token column) searches ALL months / years —
+  // a November token used to appear only when the Month filter happened to include November.
+  const searchingAll = search.trim() !== "" || (colQ.token ?? "").trim() !== "";
+  const scopeFiltered = useMemo(()=>proposals.filter((p)=>{
+    if (!searchingAll && monthSel.length && !monthSel.includes(p.month)) return false;
+    if (!searchingAll && yearSel.length  && !yearSel.includes(propYear(p))) return false;
     if (stateSel.length  && !stateSel.includes(p.state)) return false;
     if (dealerStatusSel.length) {
       const st = isDealerInactive((p as any).dealerCode, p.dealerName) ? "Inactive" : "Active";
@@ -493,27 +555,105 @@ export default function ApproverDashboard() {
       if (submittedFrom && d < submittedFrom) return false;
       if (submittedTo   && d > submittedTo)   return false;
     }
-    if (search){ const q=search.toLowerCase();
-      return p.dealerName.toLowerCase().includes(q)||p.rsmName.toLowerCase().includes(q)||
-            p.location.toLowerCase().includes(q)||(p.tokenNumber??"").toLowerCase().includes(q); }
+    if (search.trim()){ const q=search.trim().toLowerCase();
+      return (p.dealerName??"").toLowerCase().includes(q)||(p.rsmName??"").toLowerCase().includes(q)||
+            ((p as any).tsmName??"").toLowerCase().includes(q)||
+            (p.location??"").toLowerCase().includes(q)||(p.tokenNumber??"").toLowerCase().includes(q); }
     return true;
-  }),[proposals,statusSel,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo]);
+  }),[proposals,monthSel,yearSel,stateSel,dealerStatusSel,isDealerInactive,search,fwdDateFilter,submittedFrom,submittedTo,searchingAll]);
+  const baseFiltered = useMemo(()=>!statusSel.length ? scopeFiltered
+    : scopeFiltered.filter((p)=>statusSel.includes(p.status)),[scopeFiltered,statusSel]);
+  const filtered = useMemo(() => {
+    // [BTL-2026-12-15] column search: every word typed must appear in that column's text
+    const n = (v: number | null | undefined) => v == null ? "" : `${v} ${Math.round(v).toLocaleString("en-IN")}`;
+    const d = (iso?: string | null) => {
+      if (!iso) return ""; const x = new Date(iso); if (isNaN(x.getTime())) return iso;
+      const dd = String(x.getDate()).padStart(2, "0"), mm = String(x.getMonth() + 1).padStart(2, "0");
+      return `${x.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" })} ${dd}.${mm}.${x.getFullYear()} ${iso.slice(0, 10)}`;
+    };
+    const colText: Record<string, (p: ProposalResponse) => string> = {
+      token:      (p) => p.tokenNumber ?? "",
+      submitted:  (p) => `${d(p.createdAt)} ${p.submittedByDisplayName ?? ""} ${p.submittedBy ?? ""}`,
+      vendor:     (p) => `${p.vendorName ?? ""} ${(p.activities ?? []).map((a: any) => a.vendorName ?? "").join(" ")}`,
+      rsm:        (p) => `${p.rsmName ?? ""} ${p.tsmName ?? ""} ${(p as any).commandoName ?? ""}`,
+      dealer:     (p) => `${p.dealerName ?? ""} ${p.location ?? ""} ${p.state ?? ""}`,
+      month:      (p) => p.month ?? "",
+      year:       (p) => String((p as any).year ?? ""),
+      activities: (p) => (p.activities ?? []).map((a) => `${a.activityType} ${a.category ?? ""}`).join(" "),
+      budget:     (p) => n(p.totalBudget),
+      lead:       (p) => n(p.totalLeadTarget),
+      retail:     (p) => n(p.totalRetailTarget),
+      cac:        (p) => n(p.cac),
+      cpl:        (p) => n(p.cpl),
+      dealerReq:  (p) => (p as any).dealerSentBack ? `yes requested ${(p as any).dealerSendBackNote ?? ""}` : "no",
+      status:     (p) => `${p.status === "NeedsRevision" ? "Needs revision" : p.status} ${p.checkedByEmail ? "forwarded" : ""}`,
+      paApproval: (p) => p.status === "Approved" ? PA_LABEL[proposalPa(p)] : "",
+    };
+    const terms = Object.entries(colQ)
+      .map(([k, v]) => [k, v.trim().toLowerCase().split(/\s+/).filter(Boolean)] as const)
+      .filter(([k, t]) => t.length > 0 && colText[k]);
+    return baseFiltered
+      .filter((p) => !postSel || (p.status === "Approved" && (isPostDone(p) === (postSel === "Submitted"))))
+      .filter((p) => !paSel.length || (p.status === "Approved" && paSel.includes(PA_LABEL[proposalPa(p)])))
+      .filter((p) => terms.every(([k, t]) => { const s = colText[k](p).toLowerCase(); return t.every((w) => s.includes(w)); }));
+  }, [baseFiltered, postSel, paSel, colQ]);
+  // [BTL-2026-12-02] state-wise + dealer-wise post-activity breakdown (follows the filters above)
+  const postBreakdown = useMemo(() => {
+    const approved = baseFiltered.filter((p) => p.status === "Approved");
+    const states = new Map<string, { done: number; pending: number }>();
+    const dealers = new Map<string, { dealer: string; state: string; done: number; pending: number;
+      actsDone: number; actsTotal: number; lastActual: string }>();
+    for (const p of approved) {
+      const done = isPostDone(p);
+      const st = p.state || "—";
+      const s = states.get(st) ?? { done: 0, pending: 0 };
+      if (done) s.done++; else s.pending++;
+      states.set(st, s);
+      const key = `${st}|${(p.dealerName || "—").trim().toLowerCase()}`;
+      const d = dealers.get(key) ?? { dealer: p.dealerName || "—", state: st, done: 0, pending: 0, actsDone: 0, actsTotal: 0, lastActual: "" };
+      if (done) d.done++; else d.pending++;
+      for (const a of p.activities ?? []) {
+        d.actsTotal++;
+        if (isActivityPostDone(a)) {
+          d.actsDone++;
+          if (a.actualEndDate! > d.lastActual) d.lastActual = a.actualEndDate!;
+        }
+      }
+      dealers.set(key, d);
+    }
+    // [BTL-2026-12-08] Submitted view → only states with submitted > 0; Pending view → only pending > 0
+    const stateRows = Array.from(states.entries()).map(([state, v]) => ({ state, ...v }))
+      .filter((s) => postSel === "Submitted" ? s.done > 0 : postSel === "Pending" ? s.pending > 0 : true)
+      .sort((a, b) => postSel === "Submitted" ? b.done - a.done || a.state.localeCompare(b.state)
+                                              : b.pending - a.pending || a.state.localeCompare(b.state));
+    const dealerRows = Array.from(dealers.values())
+      .filter((d) => postSel === "Submitted" ? d.done > 0 : postSel === "Pending" ? d.pending > 0 : true)
+      .sort((a, b) => postSel === "Submitted" ? b.done - a.done || a.dealer.localeCompare(b.dealer)
+                                              : b.pending - a.pending || a.dealer.localeCompare(b.dealer));
+    return { stateRows, dealerRows, approved: approved.length };
+  }, [baseFiltered, postSel]);
   // Pending proposals hidden only by the Month / Year selection (shown as a hint)
   const pendingOutsidePeriod = useMemo(() => proposals.filter((p) => p.status === "Pending" && (
     (monthSel.length > 0 && !monthSel.includes(p.month)) ||
-    (yearSel.length  > 0 && !yearSel.includes(String((p as any).year ?? ""))))).length,
+    (yearSel.length  > 0 && !yearSel.includes(propYear(p))))).length,
     [proposals, monthSel, yearSel]);
   const pendingFiltered = useMemo(()=>filtered.filter((p)=>p.status==="Pending"),[filtered]);
   // Approved AND not yet notified — the only rows the Checker can bulk-notify
   const notifiableFiltered = useMemo(
     ()=>filtered.filter((p)=>p.status==="Approved"&&!p.dealerNotified),[filtered]);
   const stats = useMemo(()=>{
-    const approved=proposals.filter((p)=>p.status==="Approved");
-    return { total:proposals.length, pending:proposals.filter((p)=>p.status==="Pending").length,
-      approved:approved.length, rejected:proposals.filter((p)=>p.status==="Rejected").length,
-      needsRevision:proposals.filter((p)=>p.status==="NeedsRevision").length,
+    const src=scopeFiltered;                               // [BTL-2026-12-02] follows the filters
+    const approved=src.filter((p)=>p.status==="Approved");
+    return { total:src.length, pending:src.filter((p)=>p.status==="Pending").length,
+      approved:approved.length, rejected:src.filter((p)=>p.status==="Rejected").length,
+      needsRevision:src.filter((p)=>p.status==="NeedsRevision").length,
+      postDone:approved.filter(isPostDone).length,
+      postPending:approved.filter((p)=>!isPostDone(p)).length,
+      paApproved:approved.filter((p)=>proposalPa(p)==="Approved").length,      // [BTL-2026-12-10]
+      paPending:approved.filter((p)=>proposalPa(p)==="Pending").length,
+      paRejected:approved.filter((p)=>proposalPa(p)==="Rejected").length,
       totalBudget:approved.reduce((s,p)=>s+p.totalBudget,0) };
-  },[proposals]);
+  },[scopeFiltered]);
   const editTotals = useMemo(()=>{
     if (!editData) return {totalBudget:0,totalLeadTarget:0,totalRetailTarget:0,cac:0,cpl:0,totalBgauss:0};
     const tb =editData.activities.reduce((s,a)=>s+num(a.budget)+num(a.additionalBudget),0);
@@ -533,9 +673,12 @@ export default function ApproverDashboard() {
     const firstDay  = new Date(year, monthIdx, 1);
     const lastDay   = new Date(year, monthIdx + 1, 0);
     const todayDate = new Date();
-    const minDate   = firstDay > todayDate ? firstDay : todayDate;
+    // [BTL-2026-12-15] Admin may correct past-month proposals → whole month allowed
+    // [BTL-2026-12-15] Admin / Checker / Manager editing a past-month proposal (e.g. budget add-on on a
+    // November proposal in December): whole month allowed — before, Save failed with "dates must fall within…"
+    const minDate   = isAdmin || firstDay > todayDate ? firstDay : todayDate;
     return { min: isoDate(minDate), max: isoDate(lastDay) };
-  }, [editData?.month, editData?.year]);
+  }, [editData?.month, editData?.year, isAdmin]);
 
   const initActuals = useCallback((p:ProposalResponse)=>{
     const init:Record<string,ActualEntry>={};
@@ -607,7 +750,11 @@ export default function ApproverDashboard() {
     const fresh=buildDailyEntries(startDate,endDate);
     setActualsData((prev)=>{
       const existing=prev[activityId]?.dailyEntries??[];
-      const merged=fresh.map((ne)=>existing.find((e)=>e.date===ne.date)??ne);
+      // [BTL-2026-12-10] keep days outside the new range that already have figures (never drop data)
+      const inRange=fresh.map((ne)=>existing.find((e)=>e.date===ne.date)??ne);
+      const keptOutside=existing.filter((e)=>(e.date<startDate||e.date>endDate)&&
+        Object.entries(e).some(([k,v])=>k!=="date"&&typeof v==="number"&&v>0));
+      const merged=(startDate&&endDate)?[...keptOutside,...inRange].sort((x,y)=>x.date.localeCompare(y.date)):existing;
       return {...prev,[activityId]:{...prev[activityId],
         dailyEntries:recalcRetailMtd(recalcEnquiryGap(recalcBookingInHand(merged)))}};
     });
@@ -740,7 +887,7 @@ export default function ApproverDashboard() {
       i===idx?{...a,mediaFiles:a.mediaFiles.filter((m)=>m.id!==mediaId)}:a)}:d);
 
   // ── Save actuals — blocked if any actual date is outside proposal month + next month ──
-  const saveActuals=async()=>{
+  const saveActuals=async(opts?:{ skipCheck?:boolean })=>{
     if (!selected) return;
     const rng=getActualDateRange(selected.month,(selected as any).year);
     const bad=selected.activities.find((a)=>{
@@ -759,6 +906,11 @@ export default function ApproverDashboard() {
       showToast(`"${badOrder.activityType}": Actual End cannot be before Actual Start.`,false);
       return;
     }
+    // [BTL-2026-12-12] something missing → popup first (Go back / Save anyway & notify)
+    if (!opts?.skipCheck) {
+      const miss=missingFromForm(selected.activities as any, actualsData as any, actualBudgets);
+      if (miss.length) { setMissingPopup(miss); return; }
+    }
     setActualsLoading(true);
     try {
       const payload=selected.activities.map((a)=>{
@@ -771,9 +923,10 @@ export default function ApproverDashboard() {
           mediaFileName:d?.mediaFileName??null,
           mediaFileType:d?.mediaFileType??null,
           dailyData: d?.dailyEntries?.length ? JSON.stringify(d.dailyEntries) : null,
+          actualBudget: budgetPayload(actualBudgets[a.id]),   // [BTL-2026-12-12]
         };
       });
-      const updated=await updateProposalActuals(selected.id,payload,instance);
+      const updated=await updateProposalActuals(selected.id,payload as any,instance);
       setProposals((prev)=>prev.map((p)=>p.id===updated.id?updated:p));
       setSelected(updated);
       showToast("Actuals saved.",true);
@@ -782,7 +935,7 @@ export default function ApproverDashboard() {
   };
 
   const openModal=(p:ProposalResponse)=>{
-    setSelected(p); setEditData(toEditable(p)); setIsEditing(false); setShowSendBack(false);
+    setSelected(p); setEditData(toEditable(p)); setIsEditing(false); setShowSendBack(false); setCacOverride(false);
     setNote(p.approverNote??""); setSendBackNote("");
     setShowNotifyDealer(false); setDealerEmailMode("dealer");
     setDealerEmailInput(p.dealerEmail??"");
@@ -876,10 +1029,21 @@ export default function ApproverDashboard() {
   };
 
   const decide=async(action:"Approved"|"Rejected")=>{
-    if (!selected) return; setActionLoading(true);
+    if (!selected) return;
+    // [BTL-2026-12-18] CAC deviation: the reason is required and is saved at the start of the approver note
+    let finalNote = note.trim();
+    const _bg = selected.activities.reduce((s,a)=>s+calcBgAmt(a.budget,a.additionalBudget,a.bgaussShare),0);
+    const _rt = selected.totalRetailTarget;
+    const cacInfo = _rt>0 && _bg/_rt > (selected.allowedCac??4000) ? { live:_bg/_rt, allowed:selected.allowedCac??4000 } : null;
+    if (cacInfo && action==="Approved") {
+      if (!cacOverride || finalNote.length < 10) { showToast("Tick 'Approve CAC deviation' and write the reason (min 10 characters).",false); return; }
+      finalNote = `[CAC deviation approved: ₹${Math.round(cacInfo.live).toLocaleString("en-IN")} vs allowed ₹${cacInfo.allowed.toLocaleString("en-IN")}/vehicle] ${finalNote}`;
+    }
+    setActionLoading(true);
     try {
       const updated=await decideProposal(selected.id,
-        {status:action,approverNote:note.trim()||null,approvedBy:account?.username??null},instance);
+        {status:action,approverNote:finalNote||null,approvedBy:account?.username??null},instance);
+      setCacOverride(false);
       setProposals((prev)=>prev.map((p)=>p.id===updated.id?updated:p));
       setSelected(updated); initActuals(updated);
       showToast(action==="Approved"?"Approved.":"Rejected.",action==="Approved"); setNote("");
@@ -1058,10 +1222,11 @@ export default function ApproverDashboard() {
     cpl:        (p: ProposalResponse) => p.cpl,
     dealerReq:  (p: ProposalResponse) => ((p as any).dealerSentBack ? 1 : 0),
     status:     (p: ProposalResponse) => (p.status === "NeedsRevision" ? "Needs revision" : p.status),
+    paApproval: (p: ProposalResponse) => (p.status === "Approved" ? PA_LABEL[proposalPa(p)] : ""),
   }), []);
   const tbl = useSortPage(filtered, apGetters, {
     storageKey: "approver", pageSize: 25,
-    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter],
+    resetOn: [statusSel, monthSel, yearSel, stateSel, dealerStatusSel, search, submittedFrom, submittedTo, fwdDateFilter, paSel, postSel, colQ],
   });
   const sp = { sortKey: tbl.sortKey, sortDir: tbl.sortDir, onSort: tbl.onSort };
 
@@ -1241,9 +1406,15 @@ export default function ApproverDashboard() {
             <div className={`ap-stats ap-stats--${isAdmin?"admin":"user"}`}>
               <StatCard label="Total" value={stats.total} color="navy" active={filterStatus==="All"} onClick={()=>setFilterStatus("All")}/>
               <StatCard label="Pending review" value={stats.pending} color="amber" active={filterStatus==="Pending"} onClick={()=>setFilterStatus("Pending")}/>
-              <StatCard label="Approved" value={stats.approved} color="green" active={filterStatus==="Approved"} onClick={()=>setFilterStatus("Approved")}/>
+              <StatCard label="Approved" value={stats.approved} color="green" active={filterStatus==="Approved"&&!postSel} onClick={()=>setFilterStatus("Approved")}/>
+              <StatCard label="Post-activity submitted" value={stats.postDone} color="teal" active={postSel==="Submitted"} onClick={()=>showPost("Submitted")}/>
+              <StatCard label="Post-activity pending" value={stats.postPending} color="orange" active={postSel==="Pending"} onClick={()=>showPost("Pending")}/>
+              {/* [BTL-2026-12-10] post-activity APPROVAL (RSM decision) */}
+              <StatCard label="Post-activity approved" value={stats.paApproved} color="green" active={paSel.length===1&&paSel[0]===PA_LABEL.Approved} onClick={()=>showPa(PA_LABEL.Approved)}/>
+              <StatCard label="Post-activity approval pending" value={stats.paPending} color="amber" active={paSel.length===1&&paSel[0]===PA_LABEL.Pending} onClick={()=>showPa(PA_LABEL.Pending)}/>
+              <StatCard label="Post-activity rejected" value={stats.paRejected} color="red" active={paSel.length===1&&paSel[0]===PA_LABEL.Rejected} onClick={()=>showPa(PA_LABEL.Rejected)}/>
               <StatCard label="Rejected" value={stats.rejected} color="red" active={filterStatus==="Rejected"} onClick={()=>setFilterStatus("Rejected")}/>
-              {isAdmin?<StatCard label="Approved budget" value={inr(stats.totalBudget)} color="navy" active={filterStatus==="Approved"} onClick={()=>setFilterStatus("Approved")}/>
+              {isAdmin?<StatCard label="Approved budget" value={inr(stats.totalBudget)} color="navy" active={filterStatus==="Approved"&&!postSel} onClick={()=>setFilterStatus("Approved")}/>
                 :<StatCard label="Needs revision" value={stats.needsRevision} color="orange" active={filterStatus==="NeedsRevision"} onClick={()=>setFilterStatus("NeedsRevision")}/>}
             </div>
             <div className="ap-filters">
@@ -1254,6 +1425,8 @@ export default function ApproverDashboard() {
               <MultiSelectDropdown label="Years" options={years} value={yearSel} onChange={setYearSel} width={120}/>
               <MultiSelectDropdown label="States" options={statesList.filter(s=>s!=="All")} value={stateSel} onChange={setStateSel} width={160}/>
               <MultiSelectDropdown label="Dealer Status" options={["Active","Inactive"]} value={dealerStatusSel} onChange={setDealerStatusSel} width={150}/>
+              <MultiSelectDropdown label="Post-Activity Approval" options={PA_OPTIONS} value={paSel}
+                onChange={(v)=>{ setPaSel(v); if (v.length) { setPostSel(""); setStatusSel(["Approved"]); } }} width={200}/>
               <button className="ap-refresh-btn" onClick={loadProposals}>↻ Refresh</button>
               {isChecker&&(
                 <button type="button" onClick={handleSendForwardSummary} disabled={summarySending||forwardedPendingCount===0}
@@ -1368,8 +1541,74 @@ export default function ApproverDashboard() {
                 )}
               </div>
             )}
+            {/* [BTL-2026-12-02] Post-activity: state-wise + dealer-wise (follows Month / Year / State filters) */}
+            {postSel&&(
+              <div className="ap-post">
+                <div className="ap-post-head">
+                  <div>
+                    <strong>📋 Post-activity {postSel.toLowerCase()}</strong>
+                    <span className="ap-post-sub">
+                      {[monthSel.join(", "), yearSel.join(", "), stateSel.length ? stateSel.join(", ") : "All states"].filter(Boolean).join(" · ")}
+                      {" · "}{postBreakdown.approved} approved proposal{postBreakdown.approved!==1?"s":""} · Submitted = actual dates + daily figures entered for every activity
+                    </span>
+                  </div>
+                  <div className="ap-post-switch">
+                    <button className={postSel==="Submitted"?"on":""} onClick={()=>showPost("Submitted")}>✓ Submitted</button>
+                    <button className={postSel==="Pending"?"on":""} onClick={()=>showPost("Pending")}>⏳ Pending</button>
+                    <button onClick={()=>setPostSel("")} title="Close">✕</button>
+                  </div>
+                </div>
+                <div className="ap-post-states">
+                  {postBreakdown.stateRows.length===0&&<span className="ap-post-empty">
+                    {postSel==="Submitted"?"No post-activity submitted yet for these filters.":"No post-activity pending for these filters."}</span>}
+                  {postBreakdown.stateRows.map((s)=>{
+                    const on = stateSel.length===1&&stateSel[0]===s.state;
+                    const isSub = postSel==="Submitted";
+                    return (
+                      <button key={s.state} className={`ap-post-state ap-post-state--${isSub?"ok":"pd"}${on?" on":""}`}
+                        title={on?"Show all states":`Only ${s.state}`}
+                        onClick={()=>setStateSel(on?[]:[s.state])}>
+                        <span className="nm">{s.state}</span>
+                        {isSub ? <span className="ok">✓ {s.done}</span> : <span className="pd">⏳ {s.pending}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="ap-post-tablewrap">
+                  <table className="ap-post-table">
+                    <thead><tr>
+                      <th>Dealer</th><th>State</th>
+                      {postSel==="Submitted"
+                        ? <th className="c">Post-activity submitted</th>
+                        : <th className="c">Post-activity pending</th>}
+                      <th className="c">Activities done</th><th className="c">Last actual end</th>
+                    </tr></thead>
+                    <tbody>
+                      {postBreakdown.dealerRows.length===0&&(
+                        <tr><td colSpan={5} className="ap-post-empty">No dealers in this view.</td></tr>)}
+                      {postBreakdown.dealerRows.map((d)=>(
+                        <tr key={`${d.state}|${d.dealer}`} onClick={()=>setSearch(d.dealer)} title="Show this dealer's proposals below">
+                          <td className="dl">{d.dealer}</td>
+                          <td>{d.state}</td>
+                          {postSel==="Submitted"
+                            ? <td className="c"><span className="ap-post-pill ok">{d.done}</span></td>
+                            : <td className="c"><span className="ap-post-pill pd">{d.pending}</span></td>}
+                          <td className="c">{d.actsDone} / {d.actsTotal}</td>
+                          <td className="c">{d.lastActual?`${d.lastActual.slice(8,10)}.${d.lastActual.slice(5,7)}.${d.lastActual.slice(0,4)}`:"—"}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
             {/* [BTL-2026-10-26c] pending proposals outside the selected Month / Year */}
-            {pendingOutsidePeriod>0&&(monthSel.length>0||yearSel.length>0)&&(
+            {searchingAll&&(monthSel.length>0||yearSel.length>0)&&(
+              <div style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:8,padding:"8px 14px",fontSize:13,marginBottom:10 }}>
+                🔎 Searching <strong>all months and years</strong> — the Month / Year filter is ignored while a search is typed.
+              </div>
+            )}
+            {!searchingAll&&pendingOutsidePeriod>0&&(monthSel.length>0||yearSel.length>0)&&(
               <div style={{ background:"#fffbeb",border:"1px solid #fde68a",borderRadius:8,padding:"8px 14px",marginBottom:10,
                 fontSize:12,color:"#92400e",display:"flex",alignItems:"center",gap:10,flexWrap:"wrap" }}>
                 ⚠ {pendingOutsidePeriod} pending proposal{pendingOutsidePeriod!==1?"s":""} from other months / years {pendingOutsidePeriod!==1?"are":"is"} hidden by the Month / Year filter.
@@ -1448,9 +1687,27 @@ export default function ApproverDashboard() {
                   <SortTh k="cpl"        label="CPL"    align="right" className="ap-num" {...sp}/>
                   {isAdmin&&<SortTh k="dealerReq" label="Dealer Req." {...sp}/>}
                   <SortTh k="status"     label="Status"            {...sp}/>
-                </tr></thead>
+                  <SortTh k="paApproval" label="Post-Activity"     {...sp}/>
+                </tr>
+                {/* [BTL-2026-12-15] column search — type in the box under any column */}
+                {(()=>{ const cs=(k:string,ph="🔍 Search")=>(
+                    <th key={k} className="ap-colsearch-cell">
+                      <input value={colQ[k]??""} placeholder={ph} onChange={(e)=>setColQ((prev)=>({ ...prev, [k]: e.target.value }))}
+                        className={colQ[k]?.trim()?"on":""} aria-label={`Search ${k}`}/>
+                    </th>);
+                  return (
+                    <tr className="ap-colsearch">
+                      {isAdmin&&<th/>}{isChecker&&<th/>}{isSuperAdmin&&<th/>}
+                      <th className="ap-colsearch-cell">{colQActive&&<button type="button" onClick={()=>setColQ({})} title="Clear column searches">✕ Clear</button>}</th>
+                      {cs("token","🔍 BG-…")}{cs("submitted","🔍 date / name")}{cs("vendor")}{isAdmin&&cs("rsm","🔍 RSM / TSM")}
+                      {cs("dealer","🔍 dealer / city")}{cs("month")}{cs("year")}{cs("activities")}
+                      {cs("budget","🔍 ₹")}{cs("lead")}{cs("retail")}{cs("cac")}{cs("cpl")}
+                      {isAdmin&&cs("dealerReq","🔍 yes/no")}{cs("status")}{cs("paApproval")}
+                    </tr>);
+                })()}
+                </thead>
                 <tbody>
-                  {filtered.length===0&&(<tr><td colSpan={(isAdmin?(isChecker?17:16):12)+(isSuperAdmin?1:0)} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
+                  {filtered.length===0&&(<tr><td colSpan={(isAdmin?(isChecker?18:17):13)+(isSuperAdmin?1:0)} className="ap-empty">{proposals.length===0?"No proposals yet.":"No results match."}</td></tr>)}
                   {tbl.pageRows.map((p)=>{
                     const isPending=p.status==="Pending"; const isChecked=selectedIds.has(p.id);
                     return (
@@ -1540,6 +1797,12 @@ export default function ApproverDashboard() {
                         <td className="ap-num" style={NOWRAP}>{inr(p.cpl)}</td>
                         {isAdmin&&<td>{dealerSentBack(p)?<span style={{ fontSize:11,color:"#92400e",background:"#fef9c3",padding:"2px 8px",borderRadius:10,fontWeight:600,cursor:"pointer",whiteSpace:"nowrap" }} onClick={(e)=>{ e.stopPropagation(); openModal(p); }}>↩ View request</span>:<span style={{ color:"#cbd5e1",fontSize:11 }}>—</span>}</td>}
                         <td><span className={statusClass(p.status)}>{p.status==="NeedsRevision"?"Needs revision":p.status}</span></td>
+                        {/* [BTL-2026-12-10] post-activity approval — hover shows each activity, who decided, when, note */}
+                        <td>{p.status==="Approved"
+                          ? <PaBadge small status={proposalPa(p)}
+                              title={(p.activities??[]).map((a)=>{ const s=activityPaApproval(a,isActivityPostDone(a));
+                                const d=paDetail(a); return `${a.activityType}: ${PA_LABEL[s]}${d?` ${d}`:""}`; }).join("\n")}/>
+                          : <span style={{ color:"#cbd5e1" }}>—</span>}</td>
                       </tr>
                     );
                   })}
@@ -1553,7 +1816,7 @@ export default function ApproverDashboard() {
       </main>
 
       {/* Lightbox */}
-      {mediaViewer&&<MediaViewer url={mediaViewer.url} name={mediaViewer.name} type={mediaViewer.type} onClose={()=>setMediaViewer(null)}/>}
+      {mediaViewer&&(()=>{ const list=mediaViewer.list?.length?mediaViewer.list:[{url:mediaViewer.url,name:mediaViewer.name,type:mediaViewer.type}]; return <MediaLightbox items={list} start={Math.max(0,list.findIndex(x=>x.url===mediaViewer.url))} onClose={()=>setMediaViewer(null)}/>; })()}
 
       {/* ══════════ FULLSCREEN MODAL ══════════ */}
       {selected&&editData&&(
@@ -1572,7 +1835,8 @@ export default function ApproverDashboard() {
               </div>
             </div>
             <div style={{ display:"flex",alignItems:"center",gap:8,flexShrink:0 }}>
-              {isAdmin&&selected.status==="Pending"&&!isEditing&&<button onClick={()=>setIsEditing(true)} style={{ background:"rgba(255,255,255,0.12)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer",fontWeight:600 }}>✏ Edit</button>}
+              {/* [BTL-2026-12-15] Admin: edit ANY proposal (any month / status) · Checker/Manager: Pending only */}
+              {((isAdmin&&selected.status==="Pending")||isSuperAdmin)&&!isEditing&&<button onClick={()=>setIsEditing(true)} style={{ background:"rgba(255,255,255,0.12)",border:"1px solid rgba(255,255,255,0.2)",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer",fontWeight:600 }}>✏ Edit</button>}
               {isEditing&&<button onClick={()=>{ setEditData(toEditable(selected)); setIsEditing(false); }} style={{ background:"rgba(255,255,255,0.08)",border:"1px solid rgba(255,255,255,0.15)",color:"#94a3b8",borderRadius:7,padding:"6px 14px",fontSize:13,cursor:"pointer" }}>✕ Cancel edit</button>}
               {isSuperAdmin&&<button onClick={()=>handleDeleteProposal(selected)} disabled={deletingId===selected.id}
                 style={{ background:"#dc2626",border:"1px solid #ef4444",color:"#fff",borderRadius:7,padding:"6px 14px",fontSize:13,
@@ -1808,6 +2072,9 @@ export default function ApproverDashboard() {
                                   <span style={{ background:"#16a34a",color:"#fff",borderRadius:4,padding:"2px 8px",fontSize:11,fontWeight:700 }}>📋 Post-Activity</span>
                                   <span style={{ fontWeight:700,fontSize:14,color:"#0a2540" }}>{a.activityType}</span>
                                   {a.category&&<span style={{ fontSize:10,fontWeight:700,padding:"2px 8px",borderRadius:3,background:a.category==="ATL"?"#eff6ff":"#dcfce7",color:a.category==="ATL"?"#1e40af":"#166534" }}>{a.category}</span>}
+                                  {/* [BTL-2026-12-10] post-activity approval of this activity */}
+                                  {selected.status==="Approved"&&(()=>{ const s=activityPaApproval(a,isActivityPostDone(a)); const d=paDetail(a);
+                                    return <PaBadge status={s} title={`${PA_LABEL[s]}${d?` ${d}`:""}`}/>; })()}
                                   <span style={{ fontSize:11,color:"#6b7280",marginLeft:"auto" }}>Planned: {fmtDate(a.startDate)} → {fmtDate(a.endDate)}</span>
                                 </div>
 
@@ -1857,6 +2124,14 @@ export default function ApproverDashboard() {
                                       }}
                                       style={{ border:`1px solid ${outOfRange(d.actualEndDate)?"#dc2626":"#bbf7d0"}`,borderRadius:6,padding:"6px 9px",fontSize:12,outline:"none",background:"#fff" }}/>
                                   </div>
+                                  {/* [BTL-2026-12-15] Forfeit + undo (Admin / Manager) */}
+                                  {isAdmin&&<ForfeitControl activity={a} canUndo={isAdmin}
+                                    onForfeit={async(reason)=>{ const u=await forfeitActivity(selected.id,a.id,reason,instance);
+                                      setProposals((prev)=>prev.map((p)=>p.id===u.id?u:p)); setSelected(u); showToast(`"${a.activityType}" forfeited.`,true); }}
+                                    onUndo={async()=>{ const u=await undoForfeitActivity(selected.id,a.id,instance);
+                                      setProposals((prev)=>prev.map((p)=>p.id===u.id?u:p)); setSelected(u); showToast(`Forfeit undone for "${a.activityType}".`,true); }}/>}
+                                  <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget||0)+(a.additionalBudget||0)}
+                                    onChange={(v)=>setActualBudgets((prev)=>({ ...prev, [a.id]: v }))}/>
                                   <div style={{ fontSize:10,color:"#6b7280",alignSelf:"center",lineHeight:1.4 }}>
                                     Allowed:<br/><strong style={{ color:"#166534" }}>{range.label}</strong>
                                   </div>
@@ -1897,7 +2172,7 @@ export default function ApproverDashboard() {
                                       <span style={{ fontSize:9,opacity:0.7 }}>{openActualsPanel[a.id]==="history"?"▲":"▼"}</span>
                                     </button>
                                     <div style={{ width:"1px",height:24,background:"#d1d5db",margin:"0 2px" }}/>
-                                    <button onClick={saveActuals} disabled={actualsLoading}
+                                    <button onClick={()=>saveActuals()} disabled={actualsLoading}
                                       style={{ background:"#16a34a",color:"#fff",border:"none",
                                         padding:"5px 16px",borderRadius:7,fontWeight:700,
                                         fontSize:12,cursor:actualsLoading?"not-allowed":"pointer",
@@ -1940,7 +2215,7 @@ export default function ApproverDashboard() {
                                           const uploadTime=new Date(m.capturedAt).toLocaleString("en-IN",{day:"2-digit",month:"short",year:"numeric",hour:"2-digit",minute:"2-digit",hour12:true});
                                           return (
                                             <div key={m.id} style={{ display:"flex",alignItems:"center",gap:8,background:"#f0fdf4",border:"1px solid #bbf7d0",borderRadius:7,padding:"6px 10px" }}>
-                                              <div style={{ width:38,height:38,flexShrink:0,borderRadius:5,overflow:"hidden",background:"#dcfce7",border:"1px solid #bbf7d0",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})}>
+                                              <div style={{ width:38,height:38,flexShrink:0,borderRadius:5,overflow:"hidden",background:"#dcfce7",border:"1px solid #bbf7d0",cursor:"pointer",display:"flex",alignItems:"center",justifyContent:"center" }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(d.proofMedia)})}>
                                                 {isImage(m.fileType)?<img src={url} alt={m.fileName} style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:isVideo(m.fileType)?<video src={url} muted style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:<span style={{ fontSize:20 }}>{mediaIcon(m.fileType)}</span>}
                                               </div>
                                               <div style={{ flex:1,minWidth:0 }}>
@@ -1948,7 +2223,7 @@ export default function ApproverDashboard() {
                                                 <div style={{ fontSize:10,color:"#6b7280",marginTop:1 }}>🕐 {uploadTime}{m.latitude!=null&&m.longitude!=null&&<a href={mapsUrl(m.latitude!,m.longitude!)} target="_blank" rel="noreferrer" onClick={(e)=>e.stopPropagation()} style={{ marginLeft:8,color:"#16a34a",textDecoration:"none",fontWeight:600,fontSize:10 }}>📍 GPS</a>}{(m.latitude==null||m.longitude==null)&&<span style={{ marginLeft:8,color:"#9ca3af",fontSize:10 }}>No GPS</span>}</div>
                                               </div>
                                               <div style={{ display:"flex",gap:5,flexShrink:0 }}>
-                                                <button type="button" onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})} style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>View</button>
+                                                <button type="button" onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(d.proofMedia)})} style={{ background:"#eff6ff",border:"1px solid #bfdbfe",color:"#1e40af",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>View</button>
                                                 <button type="button" onClick={()=>removeProof(a.id,m.id)} style={{ background:"#fee2e2",border:"none",color:"#991b1b",borderRadius:5,padding:"3px 7px",fontSize:10,fontWeight:600,cursor:"pointer" }}>✕</button>
                                               </div>
                                             </div>
@@ -2018,7 +2293,7 @@ export default function ApproverDashboard() {
                                             <tr style={{ background:"#1e293b" }}>
                                               <th style={{ padding:"8px 10px",textAlign:"left",color:"#e2e8f0",fontSize:10,fontWeight:700,width:95 }}>Date</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#e2e8f0",fontSize:10,fontWeight:700 }}>Opening<br/>Stock</th>
-                                              <th style={{ padding:"8px 8px",textAlign:"center",color:"#fde68a",fontSize:10,fontWeight:700 }}>Canopy</th>
+                                              <th style={{ padding:"8px 8px",textAlign:"center",color:"#fde68a",fontSize:10,fontWeight:700 }}>{a.activityType||"Canopy"}</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#93c5fd",fontSize:10,fontWeight:700 }}>Planned</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#6ee7b7",fontSize:10,fontWeight:700 }}>Actual</th>
                                               <th style={{ padding:"8px 8px",textAlign:"center",color:"#a7f3d0",fontSize:10,fontWeight:700 }}>Walk in</th>
@@ -2057,7 +2332,7 @@ export default function ApproverDashboard() {
                                                     <input type="number" min={0} max={20}
                                                       style={{ width:40,textAlign:"center",border:"1px solid #fde68a",borderRadius:4,padding:"2px",fontSize:11,outline:"none",background:"#fefce8",fontWeight:700 }}
                                                       value={setupCount||""} placeholder="0"
-                                                      title="Canopy — Enquiry Plan = 35 × count, TD Plan = 30 × count"
+                                                      title={`${a.activityType||"Canopy"} — Enquiry Plan = 35 × count, TD Plan = 30 × count`}
                                                       onChange={(ev)=>{
                                                         const sc=parseInt(ev.target.value)||0;
                                                         setDailyField(a.id,entry.date,"setupCount",sc);
@@ -2162,7 +2437,7 @@ export default function ApproverDashboard() {
                                                       {photosOnDay.slice(0,2).map(m=>{
                                                         const url=m.fileUrl.startsWith("http")?m.fileUrl:`${API_BASE}${m.fileUrl}`;
                                                         return (
-                                                          <div key={m.id} style={{ width:26,height:26,borderRadius:3,overflow:"hidden",cursor:"pointer",border:"1px solid #bbf7d0",flexShrink:0 }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType})}>
+                                                          <div key={m.id} style={{ width:26,height:26,borderRadius:3,overflow:"hidden",cursor:"pointer",border:"1px solid #bbf7d0",flexShrink:0 }} onClick={()=>setMediaViewer({url,name:m.fileName,type:m.fileType,list:toGallery(photosOnDay)})}>
                                                             {isImage(m.fileType)?<img src={url} alt={m.fileName} style={{ width:"100%",height:"100%",objectFit:"cover" }}/>:<span style={{ fontSize:14,lineHeight:"26px",display:"block",textAlign:"center" }}>{mediaIcon(m.fileType)}</span>}
                                                           </div>
                                                         );
@@ -2234,7 +2509,7 @@ export default function ApproverDashboard() {
                                             </tr>
 
                                             <tr style={{ background:"#fef9c3" }}>
-                                              <td style={{ padding:"6px 10px",fontWeight:700,color:"#92400e",fontSize:11 }}>Avg Per Canopy</td>
+                                              <td style={{ padding:"6px 10px",fontWeight:700,color:"#92400e",fontSize:11 }}>Avg Per {a.activityType||"Canopy"}</td>
                                               <td/><td/>
                                               {(()=>{
                                                 const totalCanopy = d.dailyEntries.reduce((s,e)=>s+(e.setupCount||0),0);
@@ -2335,9 +2610,11 @@ export default function ApproverDashboard() {
                 const liveCAC = retail>0?bgAmt/retail:0;
                 const allowedCac=selected.allowedCac??4000;
                 const cacExceedsLimit=liveCAC>allowedCac&&retail>0;
+                // [BTL-2026-12-18] lock applies to the Checker (must forward); the Final Approver IS the deviation approver
+                const cacLocked = cacExceedsLimit && !isFinalApprover;
                 return (
                   <>
-                    {cacExceedsLimit?(<div style={{ background:"#fef2f2",border:"1px solid #fecaca",borderLeft:"4px solid #ef4444",borderRadius:8,padding:"12px 16px",marginBottom:16,fontSize:13 }}><div style={{ fontWeight:700,color:"#991b1b",marginBottom:4,fontSize:14 }}>⚠ CAC Limit Exceeded — Deviation Approval Required</div><div style={{ color:"#7f1d1d" }}>Live CAC <strong>₹{Math.round(liveCAC).toLocaleString("en-IN")}</strong> exceeds allowed <strong>₹{allowedCac.toLocaleString("en-IN")}/vehicle</strong> for a <strong>{selected.type} dealer</strong>.</div><div style={{ color:"#991b1b",fontSize:12,marginTop:6,fontWeight:500 }}>🔒 Approve / Reject / Send back disabled. <strong>Forward</strong> for deviation approval.</div></div>):selected.cacWarning?(<div style={{ background:"#fefce8",border:"1px solid #fde68a",borderLeft:"3px solid #f59e0b",borderRadius:8,padding:"10px 14px",marginBottom:16,fontSize:13,color:"#92400e" }}>⚠ {selected.cacWarning}</div>):null}
+                    {cacExceedsLimit?(<div style={{ background:"#fef2f2",border:"1px solid #fecaca",borderLeft:"4px solid #ef4444",borderRadius:8,padding:"12px 16px",marginBottom:16,fontSize:13 }}><div style={{ fontWeight:700,color:"#991b1b",marginBottom:4,fontSize:14 }}>⚠ CAC Limit Exceeded — Deviation Approval Required</div><div style={{ color:"#7f1d1d" }}>Live CAC <strong>₹{Math.round(liveCAC).toLocaleString("en-IN")}</strong> exceeds allowed <strong>₹{allowedCac.toLocaleString("en-IN")}/vehicle</strong> for a <strong>{selected.type} dealer</strong>.</div><div style={{ color:"#991b1b",fontSize:12,marginTop:6,fontWeight:500 }}>{isFinalApprover?<>As Final Approver you can approve the deviation below with a reason.</>:<>🔒 Approve / Reject / Send back disabled. <strong>Forward</strong> for deviation approval.</>}</div></div>):selected.cacWarning?(<div style={{ background:"#fefce8",border:"1px solid #fde68a",borderLeft:"3px solid #f59e0b",borderRadius:8,padding:"10px 14px",marginBottom:16,fontSize:13,color:"#92400e" }}>⚠ {selected.cacWarning}</div>):null}
                     {isAdmin&&selected.status==="Pending"&&!isEditing&&(
                       <div style={{ background:"#fff",border:"1px solid #e2e8f0",borderRadius:10,padding:"20px",marginBottom:20 }}>
                         <p style={{ fontWeight:700,fontSize:14,color:"#0a2540",marginBottom:4 }}>Actions</p>
@@ -2365,17 +2642,30 @@ export default function ApproverDashboard() {
                           </div>
                         )}
                         <div className="ap-sendback-row" style={{ marginBottom:isForwardOnly?0:16 }}>
-                          <button className="ap-sendback-trigger" disabled={cacExceedsLimit} onClick={()=>setShowSendBack(v=>!v)}>↩ Send back for revision</button>
+                          <button className="ap-sendback-trigger" disabled={cacLocked} onClick={()=>setShowSendBack(v=>!v)}>↩ Send back for revision</button>
                         </div>
                         {showSendBack&&(<div className="ap-sendback-box"><p className="ap-sendback-label">Explain what needs to be revised:</p><textarea className="ap-note-input" rows={3} placeholder="e.g. Please increase target for Road Show…" value={sendBackNote} onChange={(e)=>setSendBackNote(e.target.value)}/><div className="ap-btn-row"><button className="ap-sendback-btn" disabled={actionLoading} onClick={handleSendBack}>{actionLoading?"Sending…":"↩ Send for revision"}</button><button className="ap-discard-btn" onClick={()=>{setShowSendBack(false);setSendBackNote("");}}>Cancel</button></div></div>)}
                         {isFinalApprover&&(
-                          <div style={{ marginTop:20,paddingTop:20,borderTop:"1px solid #e2e8f0",opacity:cacExceedsLimit?0.4:1,pointerEvents:cacExceedsLimit?"none":"auto" }}>
-                            {cacExceedsLimit&&<div style={{ background:"#f1f5f9",border:"1px solid #e2e8f0",borderRadius:7,padding:"10px 14px",marginBottom:14,fontSize:12,color:"#64748b",textAlign:"center",fontWeight:500 }}>🔒 Approve / Reject locked — CAC exceeds limit</div>}
+                          <div style={{ marginTop:20,paddingTop:20,borderTop:"1px solid #e2e8f0" }}>
+                            {cacExceedsLimit&&(
+                              <label style={{ display:"flex",gap:10,alignItems:"flex-start",background:cacOverride?"#fff7ed":"#fef2f2",border:`1px solid ${cacOverride?"#fdba74":"#fecaca"}`,borderRadius:8,padding:"12px 14px",marginBottom:14,cursor:"pointer" }}>
+                                <input type="checkbox" checked={cacOverride} onChange={(e)=>setCacOverride(e.target.checked)} style={{ width:17,height:17,marginTop:2,accentColor:"#ea580c",flexShrink:0 }}/>
+                                <span style={{ fontSize:13,color:"#7c2d12" }}>
+                                  <strong>Approve CAC deviation</strong> — live CAC ₹{Math.round(liveCAC).toLocaleString("en-IN")} is above the allowed ₹{allowedCac.toLocaleString("en-IN")}/vehicle.
+                                  <span style={{ display:"block",fontSize:12,color:"#9a3412",marginTop:3 }}>Write the reason below (required, min 10 characters). It is saved with the decision as the approver note.</span>
+                                </span>
+                              </label>
+                            )}
                             <p style={{ fontSize:13,color:"#6b7280",margin:"0 0 8px" }}>Final decision:</p>
-                            <textarea className="ap-note-input" rows={3} placeholder="Add a note for RSM (optional)…" value={note} onChange={(e)=>setNote(e.target.value)} disabled={cacExceedsLimit}/>
+                            <textarea className="ap-note-input" rows={3}
+                              placeholder={cacExceedsLimit?"Reason for approving the CAC deviation (required)…":"Add a note for RSM (optional)…"}
+                              value={note} onChange={(e)=>setNote(e.target.value)}
+                              style={cacExceedsLimit&&cacOverride&&note.trim().length<10?{ borderColor:"#f97316" }:undefined}/>
                             <div className="ap-btn-row">
-                              <button className="ap-approve-btn" disabled={actionLoading||cacExceedsLimit} onClick={()=>decide("Approved")}>{actionLoading?"Processing…":"✓  Approve"}</button>
-                              <button className="ap-reject-btn" disabled={actionLoading||cacExceedsLimit} onClick={()=>decide("Rejected")}>{actionLoading?"Processing…":"✕  Reject"}</button>
+                              <button className="ap-approve-btn" disabled={actionLoading||(cacExceedsLimit&&(!cacOverride||note.trim().length<10))}
+                                title={cacExceedsLimit&&!cacOverride?"Tick 'Approve CAC deviation' first":cacExceedsLimit&&note.trim().length<10?"Write the deviation reason (min 10 characters)":undefined}
+                                onClick={()=>decide("Approved")}>{actionLoading?"Processing…":cacExceedsLimit?"✓  Approve with CAC deviation":"✓  Approve"}</button>
+                              <button className="ap-reject-btn" disabled={actionLoading} onClick={()=>decide("Rejected")}>{actionLoading?"Processing…":"✕  Reject"}</button>
                             </div>
                           </div>
                         )}
@@ -2564,6 +2854,8 @@ export default function ApproverDashboard() {
         </div>
       )}
 
+      {missingPopup&&<MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={()=>setMissingPopup(null)}
+        onSave={async()=>{ await saveActuals({ skipCheck:true }); setMissingPopup(null); }}/>}
       {toast&&(<div className={`ap-toast ${toast.ok?"ap-toast-ok":"ap-toast-err"}`}>{toast.ok?"✓":"✕"}&nbsp;{toast.msg}</div>)}
     </div>
   );

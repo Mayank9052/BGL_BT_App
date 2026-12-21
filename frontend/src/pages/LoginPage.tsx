@@ -1,5 +1,8 @@
 // src/pages/LoginPage.tsx
-import { useState } from "react";
+// [BTL-2026-11-30] 3D login: perspective road + glow scene, scooter on a 3D podium with mouse parallax,
+//                  glass sign-in card that tilts in 3D. Sign-in logic unchanged.
+//                  Tilt / parallax only on mouse devices; off for touch and "reduce motion".
+import { useEffect, useRef, useState } from "react";
 import { useMsal } from "@azure/msal-react";
 import { InteractionStatus } from "@azure/msal-browser";
 import { useNavigate, Link } from "react-router-dom";
@@ -22,6 +25,36 @@ export default function LoginPage({ onDealerLogin }: LoginPageProps) {
   const [dealerLoading, setDealerLoading] = useState(false);
   const [dealerError, setDealerError] = useState<string | null>(null);
   const [showPassword, setShowPassword] = useState(false);
+
+  // ── 3D parallax: pointer position → CSS vars --px / --py (-1…1), throttled with rAF ──
+  const rootRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const fine = window.matchMedia("(hover: hover) and (pointer: fine)").matches;
+    const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!fine || calm) return;
+    let frame = 0;
+    const onMove = (e: PointerEvent) => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const x = (e.clientX / window.innerWidth) * 2 - 1;
+        const y = (e.clientY / window.innerHeight) * 2 - 1;
+        root.style.setProperty("--px", x.toFixed(3));
+        root.style.setProperty("--py", y.toFixed(3));
+      });
+    };
+    const onLeave = () => { root.style.setProperty("--px", "0"); root.style.setProperty("--py", "0"); };
+    window.addEventListener("pointermove", onMove);
+    document.addEventListener("pointerleave", onLeave);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      document.removeEventListener("pointerleave", onLeave);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, []);
+
   const handleLogin = () => {
     instance.loginRedirect(loginRequest).catch(console.error);
   };
@@ -56,7 +89,17 @@ export default function LoginPage({ onDealerLogin }: LoginPageProps) {
   };
 
   return (
-    <div className="login-root">
+    <div className="login-root" ref={rootRef}>
+      {/* 3D background scene (decorative) */}
+      <div className="lg-scene" aria-hidden="true">
+        <div className="lg-sky" />
+        <div className="lg-floor"><div className="lg-grid" /><div className="lg-road" /></div>
+        <span className="lg-orb lg-orb--a" />
+        <span className="lg-orb lg-orb--b" />
+        <span className="lg-orb lg-orb--c" />
+        <span className="lg-bolt">⚡</span>
+      </div>
+
       {/* Left panel – brand */}
       <div className="login-brand">
         <div className="login-brand-inner">
@@ -67,25 +110,30 @@ export default function LoginPage({ onDealerLogin }: LoginPageProps) {
               className="login-logo-img"
             />
           </div>
-          {/* <p className="login-brand-sub" style={{ marginTop: -8 }}>
-            Field activity, budgets, and approvals — powered end to end.
-          </p> */}
+          <div className="lg-chips" aria-hidden="true">
+            <span>⚡ Electric</span><span>📍 BTL Activities</span><span>✓ Approvals</span>
+          </div>
+          {/* Scooter on a 3D podium */}
           <div className="login-scooty-wrap">
-            <img src="/login/Bg0-scooty.png" alt="BGauss scooter" className="login-scooty-img" />
+            <div className="lg-stage">
+              <div className="lg-podium"><span className="lg-podium-ring" /><span className="lg-podium-ring lg-podium-ring--2" /></div>
+              <img src="/login/Bg0-scooty.png" alt="BGauss scooter" className="login-scooty-img" />
+              <img src="/login/Bg0-scooty.png" alt="" aria-hidden="true" className="lg-reflection" />
+            </div>
           </div>
         </div>
       </div>
 
       {/* Right panel – login card */}
       <div className="login-card-panel">
-        <div className="login-card-logo-top">
-          <img
-            src="/login/BGauss_Logo_transparent.png"
-            alt="BGauss"
-            className="login-card-logo-img"
-          />
-        </div>
         <div className="login-card">
+          <div className="login-card-logo-top">
+            <img
+              src="/login/BGauss_Logo_transparent.png"
+              alt="BGauss"
+              className="login-card-logo-img"
+            />
+          </div>
           <div className="login-card-header">
             <h2 className="login-card-title">Welcome back</h2>
             <p className="login-card-desc">
