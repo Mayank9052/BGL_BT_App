@@ -4,6 +4,7 @@
 // Grand Totals rows always cover ALL filtered rows, not just the current page.
 import { useEffect, useMemo, useState } from "react";
 import MultiSelectFilter, { type MsOption } from "../components/MultiSelectFilter";   // [BTL-2026-12-21]
+import BudgetUtilizationReport from "../components/BudgetUtilizationReport";           // [BTL-2026-12-22]
 import { useNavigate } from "react-router-dom";
 import { useMsal } from "@azure/msal-react";
 import { useAuthStore } from "../store/authStore";
@@ -1306,6 +1307,11 @@ export default function DashboardPage() {
                   </>
                 )}
               </section>
+
+              {/* ── [BTL-2026-12-22] Budget utilisation — month-wise, state-wise / dealer-wise ── */}
+              <BudgetUtilizationReport proposals={baseFiltered}
+                filterLabel={[stateFilter !== "All" ? `State: ${stateFilter}` : "", monthFilter !== "All" ? `Month: ${monthFilter}` : "",
+                  yearFilter !== "All" ? `Year: ${yearFilter}` : ""].filter(Boolean).join(" · ")} />
             </>
           )}
 

@@ -99,7 +99,9 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
   const rejected = cn.cnStatus === "RsmRejected";
   const byAccounts = cn.cnStatus === "AccountsRejected" || cn.cnStatus === "AccountsRevision";   // [BTL-2026-11-17]
   const amt = parseFloat(invAmt);
-  const amtInvalid = invAmt !== "" && (!(amt > 0) || amt > cn.approvedBgaussAmount);
+  // [BTL-2026-12-22] any amount from ₹1 up to the higher of approved BGauss / actual budget entered (RSM-approved)
+  const invLimit = Math.max(cn.invoiceLimit ?? 0, cn.approvedBgaussAmount, Math.round(cn.enteredActualBudget ?? 0));
+  const amtInvalid = invAmt !== "" && (!(amt > 0) || amt > invLimit);
 
   return (
     <div style={box}>
@@ -239,11 +241,12 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
             {cn.cnFinalInvoiceUrl ? "Replace invoice in BGauss's name" : "Upload invoice in BGauss's name"}
           </div>
           <div style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}>
-            Amount must not exceed the approved BGauss amount <strong>{inr(cn.approvedBgaussAmount)}</strong>.
+            Enter the invoice amount (₹1 – <strong>{inr(invLimit)}</strong>). Approved BGauss {inr(cn.approvedBgaussAmount)}
+            {(cn.enteredActualBudget ?? 0) > 0 && <> · actual budget entered {inr(cn.enteredActualBudget!)}</>}. A lower amount is fine.
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <input type="file" accept="application/pdf,image/*" onChange={(e) => setInvFile(e.target.files?.[0] ?? null)} style={{ fontSize: 12 }} />
-            <input type="number" min={1} max={cn.approvedBgaussAmount} step="1" value={invAmt}
+            <input type="number" min={1} max={invLimit} step="1" value={invAmt}
               onChange={(e) => setInvAmt(e.target.value)} placeholder="Invoice amount ₹"
               style={{ ...input, width: 150, borderColor: amtInvalid ? "#dc2626" : "#d1d5db" }} />
             <button disabled={busy || !invFile || !(amt > 0) || amtInvalid}
@@ -252,7 +255,9 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
               {busy ? "Uploading…" : "📤 Upload Invoice"}
             </button>
           </div>
-          {amtInvalid && <div style={{ fontSize: 11, color: "#dc2626", marginTop: 4 }}>Enter an amount between ₹1 and {inr(cn.approvedBgaussAmount)}.</div>}
+          {amtInvalid && <div style={{ fontSize: 11, color: "#dc2626", marginTop: 4 }}>
+            {amt > invLimit ? <>Above the allowed {inr(invLimit)}. If the actual spend is higher, update the Actual Budget on the post-activity first.</> : <>Enter an amount of ₹1 or more.</>}
+          </div>}
         </div>
       )}
 

@@ -59,6 +59,12 @@ public static class CnReportBuilder
         return Math.Round((a.Budget + a.AdditionalBudget) * share / 100m, 0, MidpointRounding.AwayFromZero);
     }
 
+    /// <summary>[BTL-2026-12-22] Highest BGauss invoice amount accepted for the CN: the approved BGauss amount,
+    /// or the Actual Budget entered on the post-activity (the figure the RSM reviewed and approved) if higher.
+    /// Any amount from Rs.1 up to this is accepted — a lower invoice is always fine.</summary>
+    public static decimal InvoiceLimit(ProposalActivity a) =>
+        Math.Max(ApprovedBgaussAmount(a), Math.Round(a.ActualBudget ?? 0m, 0, MidpointRounding.AwayFromZero));
+
     public static CnReportRow Build(Proposal p, ProposalActivity a)
     {
         var (leads, retail, leadsSrc, retailSrc) = SumActuals(a.DailyData);

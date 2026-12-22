@@ -164,6 +164,8 @@ public class CnController : ControllerBase
             report     = r,
             cnStatus   = s.ToString(),
             approvedBgaussAmount = CnReportBuilder.ApprovedBgaussAmount(a),
+            invoiceLimit         = CnReportBuilder.InvoiceLimit(a),           // [BTL-2026-12-22]
+            enteredActualBudget  = a.ActualBudget,
             rsmEmails      = CnEmailService.Split(m?.RsmEmail),
             accountsEmails = (c.IsChecker || c.IsAccounts) ? _mail.AccountsEmails : new List<string>(),
 
@@ -362,12 +364,16 @@ public class CnController : ControllerBase
         if (dto.Amount <= 0)
             return BadRequest(new { message = "Invoice amount must be greater than zero." });
 
-        var maxAmount = CnReportBuilder.ApprovedBgaussAmount(a);
+        // [BTL-2026-12-22] limit = approved BGauss amount OR the Actual Budget the RSM approved, whichever is higher.
+        // Lower amounts are always accepted.
+        var maxAmount = CnReportBuilder.InvoiceLimit(a);
         if (dto.Amount > maxAmount)
             return BadRequest(new
             {
-                message = $"Invoice amount Rs.{dto.Amount:N0} exceeds the approved BGauss amount Rs.{maxAmount:N0}. " +
-                          "Correct the invoice, or raise a budget addition first.",
+                message = $"Invoice amount Rs.{dto.Amount:N0} is above the allowed Rs.{maxAmount:N0} " +
+                          $"(approved BGauss Rs.{CnReportBuilder.ApprovedBgaussAmount(a):N0}" +
+                          (a.ActualBudget is > 0 ? $", actual budget entered Rs.{a.ActualBudget:N0}" : "") + "). " +
+                          "Enter the correct Actual Budget on the post-activity first, then upload the invoice.",
             });
 
         var replaced = !string.IsNullOrWhiteSpace(a.CnFinalInvoiceUrl);

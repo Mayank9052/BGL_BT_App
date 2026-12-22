@@ -29,6 +29,8 @@ export interface CnActivityState {
   report: CnReportRow;
   cnStatus: CnStatus;
   approvedBgaussAmount: number;
+  invoiceLimit?: number;               // [BTL-2026-12-22] max(approved BGauss, actual budget entered)
+  enteredActualBudget?: number | null;
   rsmEmails: string[]; accountsEmails: string[];
   cnRequestedAt: string | null; cnRequestedByEmail: string | null;
   cnRsmDecidedAt: string | null; cnRsmDecidedByEmail: string | null; cnRsmDecisionNote: string | null;
