@@ -6,6 +6,8 @@ using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.SqlClient;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using System.Security.Claims;
 using System.Security.Cryptography;
 
@@ -461,14 +463,21 @@ public class DealerAuthController : ControllerBase
             if (string.IsNullOrWhiteSpace(dto.Email))
                 return BadRequest(new { message = "Email is required." });
 
+            // [BTL-2026-12-22] dealers AND staff password logins (RSM / TSM / ZSM / Commando) — the page offers both.
+            // Microsoft (@bgauss.com SSO) accounts have no portal password, so they are not reset here.
+            var email = dto.Email.Trim().ToLower();
             var user = await _db.Users.FirstOrDefaultAsync(
-                u => u.Email.ToLower() == dto.Email.Trim().ToLower()
+                u => u.Email.ToLower() == email
                   && u.AuthType == "Local"
-                  && u.Role == "Dealer");
+                  && (u.Role == "Dealer" || u.Role == "RSM" || u.Role == "TSM" || u.Role == "ZSM" || u.Role == "Commando"));
 
-            // Always return success to avoid leaking which emails exist
+            // Always return success to avoid leaking which emails exist — but log why nothing was sent
             if (user is null || !user.IsActive)
+            {
+                _logger.LogInformation("Forgot-password: no mail sent for {Email} — {Why}", email,
+                    user is null ? "no active password login (Dealer/RSM/TSM/ZSM/Commando) with this email" : "account inactive");
                 return Ok(new { message = "If an account exists with this email, a reset link has been sent." });
+            }
 
             var rawToken = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32))
                 .Replace("+", "-").Replace("/", "_").Replace("=", "");
@@ -478,9 +487,11 @@ public class DealerAuthController : ControllerBase
             await _audit.LogAsync(user.Email, user.DisplayName, user.Role, "Local", "PasswordForgotRequested");
             await _db.SaveChangesAsync();
 
-            var origin    = HttpContext.Request.Headers["Origin"].FirstOrDefault()
-                            ?? "https://btl.bgauss.com"; // fallback if Origin header missing
-            var resetLink = $"{origin}/reset-password?token={rawToken}&email={Uri.EscapeDataString(user.Email)}";
+            // [BTL-2026-12-22] always the live portal (Smtp:PortalBaseUrl), never the browser's origin —
+            // a request made from localhost used to mail a localhost link nobody else can open.
+            var cfg       = HttpContext.RequestServices.GetRequiredService<IConfiguration>();
+            var baseUrl   = (cfg["Smtp:PortalBaseUrl"] is { Length: > 0 } u0 ? u0 : "https://btl.bgauss.com").TrimEnd('/');
+            var resetLink = $"{baseUrl}/reset-password?token={rawToken}&email={Uri.EscapeDataString(user.Email)}";
 
             var (sent, error) = await _emailService.SendPasswordResetEmailAsync(
                 user.Email, user.DisplayName, resetLink);

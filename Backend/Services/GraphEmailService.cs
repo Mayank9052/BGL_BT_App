@@ -522,7 +522,9 @@ public class GraphEmailService : IEmailService
             // The mailbox that will appear as the sender — must be a real mailbox
             // in your tenant, and the app registration must have Mail.Send
             // (Application) permission with admin consent to send as it.
-            var senderMailbox = _settings.ApproverEmail;
+            // [BTL-2026-12-22] same sender as every other automatic mail (portal mailbox), else ApproverEmail
+            var senderMailbox = _config["Smtp:DigestSenderMailbox"];
+            if (string.IsNullOrWhiteSpace(senderMailbox) || !senderMailbox.Contains('@')) senderMailbox = _settings.ApproverEmail;
 
             var body = $"""
                 <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:520px;margin:0 auto;

@@ -90,16 +90,14 @@ public class CnController : ControllerBase
     private static bool EmailIn(string email, params string?[] lists) =>
         CnEmailService.Split(lists).Contains(email, StringComparer.OrdinalIgnoreCase);
 
-    private static bool NameIs(string? a, string? b)
-    {
-        var na = DealerNameMatcher.Normalize(a);
-        return na.Length > 0 && na == DealerNameMatcher.Normalize(b);
-    }
+    // [BTL-2026-12-22] same tolerant person match as the staff dashboard (my-team-proposals):
+    // ignores initials, titles and spacing — "R Karthigaiselvan" == "Karthigai Selvan" == "Mr. Saurabh Jauhari"/"Saurabh Jauhari".
+    // Before, this was an exact match, so a proposal shown on an RSM's dashboard could still give "CN: HTTP 403".
+    private static bool NameIs(string? a, string? b) => DealerNameMatcher.SamePerson(a, b);
 
     private static bool IsRsmFor(Caller c, Proposal p, DealerTeamMapping? m) =>
-        m != null
-            ? EmailIn(c.Email, m.RsmEmail) || NameIs(c.Name, m.Rsm)
-            : NameIs(c.Name, p.RsmName);
+        (m != null && (EmailIn(c.Email, m.RsmEmail) || NameIs(c.Name, m.Rsm)))
+        || NameIs(c.Name, p.RsmName);
 
     private static bool IsTeamFor(Caller c, Proposal p, DealerTeamMapping? m) =>
         IsRsmFor(c, p, m)
