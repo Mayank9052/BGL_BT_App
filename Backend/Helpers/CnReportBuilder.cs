@@ -43,7 +43,8 @@ public record CnReportRow(
     int      VendorInvoiceCount,
     bool     HasFinalInvoice,
     string   CnStatus,
-    string?  CnNumber);
+    string?  CnNumber,
+    decimal? EnteredActualBudget = null);   // [BTL-2026-12-12] post-activity "Actual Budget"
 
 public static class CnReportBuilder
 {
@@ -57,6 +58,12 @@ public static class CnReportBuilder
         var share = a.BGaussShare > 0 ? a.BGaussShare : 100m;
         return Math.Round((a.Budget + a.AdditionalBudget) * share / 100m, 0, MidpointRounding.AwayFromZero);
     }
+
+    /// <summary>[BTL-2026-12-22] Highest BGauss invoice amount accepted for the CN: the approved BGauss amount,
+    /// or the Actual Budget entered on the post-activity (the figure the RSM reviewed and approved) if higher.
+    /// Any amount from Rs.1 up to this is accepted — a lower invoice is always fine.</summary>
+    public static decimal InvoiceLimit(ProposalActivity a) =>
+        Math.Max(ApprovedBgaussAmount(a), Math.Round(a.ActualBudget ?? 0m, 0, MidpointRounding.AwayFromZero));
 
     public static CnReportRow Build(Proposal p, ProposalActivity a)
     {
@@ -86,7 +93,8 @@ public static class CnReportBuilder
             leadsSrc, retailSrc,
             photos, invoices,
             !string.IsNullOrWhiteSpace(a.CnFinalInvoiceUrl),
-            a.CnStatus.ToString(), a.CnNumber);
+            a.CnStatus.ToString(), a.CnNumber,
+            a.ActualBudget is > 0 ? a.ActualBudget : null);
     }
 
     public static (int Leads, int Retail, string LeadsSource, string RetailSource) SumActuals(string? dailyJson)

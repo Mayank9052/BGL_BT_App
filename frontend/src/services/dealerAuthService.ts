@@ -36,6 +36,8 @@ export interface BulkPreviewDealer {
   contactPerson: string;
   proposedEmail: string;
   hasRealEmail:  boolean;
+  erpEmail?:     string | null;   // [BTL-2026-12-15]
+  emailInUseBy?: string | null;   // ERP email already belongs to this login → dealer-code login is used
 }
 export interface BulkPreviewResult {
   totalInBapl:     number;
@@ -51,6 +53,7 @@ export interface BulkImportResult {
   defaultPassword: string;
   errors:          string[];
   dealers:         { customerCode: string; customerName: string; city: string; state: string; email: string }[];
+  fallbacks?:      { customerCode: string; customerName: string; erpEmail: string | null; loginEmail: string; usedBy: string }[];
 }
 export interface BulkStatusResult {
   totalDealersInBapl: number;
@@ -169,6 +172,33 @@ export function getDealerUser(): DealerLoginResponse | null {
 export function dealerLogout(): void {
   localStorage.removeItem(DEALER_TOKEN_KEY);
   localStorage.removeItem(DEALER_USER_KEY);
+  localStorage.removeItem(SSO_STAFF_KEY);
+}
+
+// ── [BTL-2026-12-21] Microsoft login → staff session ─────────────────────────
+// An RSM/TSM/ZSM/Commando who signs in with Microsoft is given the same staff token
+// as the password login (backend /api/employee-auth/sso-exchange), stored under the
+// same keys, so they get the same role dashboard. The flag tells logout to also
+// sign out of Microsoft; otherwise they'd be signed straight back in.
+const SSO_STAFF_KEY = "bgauss_sso_staff";
+
+export function isSsoStaffSession(): boolean {
+  return localStorage.getItem(SSO_STAFF_KEY) === "1";
+}
+
+/** Returns the staff session, or null when this Microsoft user is not a staff role. */
+export async function ssoStaffExchange(msAccessToken: string): Promise<DealerLoginResponse | null> {
+  const res = await fetch(`${API_BASE_URL}/api/employee-auth/sso-exchange`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${msAccessToken}` },
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(await extractErrorMessage(res, "Could not open the staff dashboard."));
+  const data: DealerLoginResponse = await res.json();
+  localStorage.setItem(DEALER_TOKEN_KEY, data.token);
+  localStorage.setItem(DEALER_USER_KEY, JSON.stringify(data));
+  localStorage.setItem(SSO_STAFF_KEY, "1");
+  return data;
 }
 
 // ── Forgot / reset password — public, no auth required ───────────────────────

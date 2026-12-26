@@ -28,7 +28,13 @@ function doneSteps(cn: CnActivityState): number {
     case "RsmApproved":        return cn.cnFinalInvoiceUrl ? 3 : 2;
     case "SentToAccounts":     return 4;
     case "CnProcessed":        return 5;
+    // [BTL-2026-11-17] Accounts statuses (CnPending / CnCleared / AccountsRejected / AccountsRevision)
+    case "CnPending":          return 4;
+    case "CnCleared":          return 5;
+    case "AccountsRejected":   return 1;
+    case "AccountsRevision":   return cn.cnFinalInvoiceUrl ? 3 : 2;
   }
+  return 0;
 }
 
 interface Props {
@@ -91,8 +97,11 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
   const meta = CN_STATUS_META[cn.cnStatus];
   const done = doneSteps(cn);
   const rejected = cn.cnStatus === "RsmRejected";
+  const byAccounts = cn.cnStatus === "AccountsRejected" || cn.cnStatus === "AccountsRevision";   // [BTL-2026-11-17]
   const amt = parseFloat(invAmt);
-  const amtInvalid = invAmt !== "" && (!(amt > 0) || amt > cn.approvedBgaussAmount);
+  // [BTL-2026-12-22] any amount from ₹1 up to the higher of approved BGauss / actual budget entered (RSM-approved)
+  const invLimit = Math.max(cn.invoiceLimit ?? 0, cn.approvedBgaussAmount, Math.round(cn.enteredActualBudget ?? 0));
+  const amtInvalid = invAmt !== "" && (!(amt > 0) || amt > invLimit);
 
   return (
     <div style={box}>
@@ -136,10 +145,23 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
           <tbody>
             <PvaRow label="Leads"  a={r.approvedLeads.toLocaleString("en-IN")}  b={r.actualLeads.toLocaleString("en-IN")}  c={pct(r.leadsAchievementPct)} />
             <PvaRow label="Retail" a={r.approvedRetail.toLocaleString("en-IN")} b={r.actualRetail.toLocaleString("en-IN")} c={pct(r.retailAchievementPct)} />
-            <PvaRow label="Budget (BGauss)" a={inr(r.approvedBudget)} b={r.actualBudget == null ? "Pending invoice" : inr(r.actualBudget)}
-              c={r.actualBudget == null || r.approvedBudget <= 0 ? "—" : pct(Math.round(r.actualBudget * 1000 / r.approvedBudget) / 10)} />
-            <PvaRow label="CPL" a={inr(r.approvedCpl)} b={inr(r.actualCpl)} c="" />
-            <PvaRow label="CAC" a={inr(r.approvedCac)} b={inr(r.actualCac)} c="" />
+            {(() => {
+              // [BTL-2026-12-08] Actual amount = BGauss invoice amount; until it is uploaded, the
+              // approved BGauss amount. CPL = amount ÷ actual leads · CAC = amount ÷ actual retail.
+              // [BTL-2026-12-12] no invoice yet → the Actual Budget entered in post-activity, else approved
+              const hasInv = r.actualBudget != null;
+              const entered = !hasInv && (r.enteredActualBudget ?? 0) > 0 ? r.enteredActualBudget! : null;
+              const amt    = hasInv ? r.actualBudget! : entered ?? r.approvedBudget;
+              const cpl    = r.actualLeads  > 0 ? Math.round(amt / r.actualLeads)  : null;
+              const cac    = r.actualRetail > 0 ? Math.round(amt / r.actualRetail) : null;
+              return (<>
+                <PvaRow label="Budget (BGauss)" a={inr(r.approvedBudget)}
+                  b={hasInv ? inr(amt) : entered != null ? `${inr(amt)} (actual entered · invoice pending)` : `${inr(amt)} (as approved · invoice pending)`}
+                  c={!hasInv || r.approvedBudget <= 0 ? "—" : pct(Math.round(amt * 1000 / r.approvedBudget) / 10)} />
+                <PvaRow label="CPL" a={inr(r.approvedCpl)} b={cpl == null ? "— (no leads yet)" : inr(cpl)} c="" />
+                <PvaRow label="CAC" a={inr(r.approvedCac)} b={cac == null ? "— (no retail yet)" : inr(cac)} c="" />
+              </>);
+            })()}
           </tbody>
         </table>
         <div style={{ fontSize: 10, color: "#94a3b8", marginTop: 3 }}>
@@ -166,8 +188,16 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
         </div>
       )}
 
-      {/* ── STEP 1: Checker → RSM ── */}
-      {cn.isChecker && (cn.cnStatus === "NotStarted" || cn.cnStatus === "RsmRejected") && (
+      {/* [BTL-2026-11-17] Accounts sent it back — show the reason to Checker / team */}
+      {byAccounts && cn.cnAccountsNote && (
+        <div style={{ background: "#fff7ed", border: "1px solid #fed7aa", borderLeft: "3px solid #ea580c",
+          borderRadius: 6, padding: "6px 10px", fontSize: 12, color: "#9a3412", marginBottom: 10 }}>
+          <strong>{cn.cnStatus === "AccountsRejected" ? "Rejected by Accounts" : "Revision requested by Accounts"}:</strong> {cn.cnAccountsNote}
+        </div>
+      )}
+
+      {/* ── STEP 1: Checker → RSM (also after Accounts rejection) ── */}
+      {cn.isChecker && (cn.cnStatus === "NotStarted" || cn.cnStatus === "RsmRejected" || cn.cnStatus === "AccountsRejected") && (
         <div style={actionBox}>
           {cn.sendToRsmBlockers.length > 0 && (
             <ul style={{ margin: "0 0 8px", paddingLeft: 18, fontSize: 11, color: "#92400e" }}>
@@ -176,7 +206,7 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
           )}
           <button disabled={busy || !cn.canSendToRsm} onClick={() => act(() => cnSendToRsm(activityId, instance), "Sent for RSM approval")}
             style={btn("#1e3a5f", busy || !cn.canSendToRsm)}>
-            {busy ? "Sending…" : rejected ? "📤 Re-send for RSM Approval" : "📤 Verify & Send for RSM Approval"}
+            {busy ? "Sending…" : (rejected || cn.cnStatus === "AccountsRejected") ? "📤 Re-send for RSM Approval" : "📤 Verify & Send for RSM Approval"}
           </button>
           {cn.rsmEmails.length > 0 && <span style={{ fontSize: 11, color: "#64748b", marginLeft: 8 }}>to {cn.rsmEmails.join(", ")}</span>}
         </div>
@@ -211,11 +241,12 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
             {cn.cnFinalInvoiceUrl ? "Replace invoice in BGauss's name" : "Upload invoice in BGauss's name"}
           </div>
           <div style={{ fontSize: 11, color: "#64748b", marginBottom: 6 }}>
-            Amount must not exceed the approved BGauss amount <strong>{inr(cn.approvedBgaussAmount)}</strong>.
+            Enter the invoice amount (₹1 – <strong>{inr(invLimit)}</strong>). Approved BGauss {inr(cn.approvedBgaussAmount)}
+            {(cn.enteredActualBudget ?? 0) > 0 && <> · actual budget entered {inr(cn.enteredActualBudget!)}</>}. A lower amount is fine.
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <input type="file" accept="application/pdf,image/*" onChange={(e) => setInvFile(e.target.files?.[0] ?? null)} style={{ fontSize: 12 }} />
-            <input type="number" min={1} max={cn.approvedBgaussAmount} step="1" value={invAmt}
+            <input type="number" min={1} max={invLimit} step="1" value={invAmt}
               onChange={(e) => setInvAmt(e.target.value)} placeholder="Invoice amount ₹"
               style={{ ...input, width: 150, borderColor: amtInvalid ? "#dc2626" : "#d1d5db" }} />
             <button disabled={busy || !invFile || !(amt > 0) || amtInvalid}
@@ -224,12 +255,14 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
               {busy ? "Uploading…" : "📤 Upload Invoice"}
             </button>
           </div>
-          {amtInvalid && <div style={{ fontSize: 11, color: "#dc2626", marginTop: 4 }}>Enter an amount between ₹1 and {inr(cn.approvedBgaussAmount)}.</div>}
+          {amtInvalid && <div style={{ fontSize: 11, color: "#dc2626", marginTop: 4 }}>
+            {amt > invLimit ? <>Above the allowed {inr(invLimit)}. If the actual spend is higher, update the Actual Budget on the post-activity first.</> : <>Enter an amount of ₹1 or more.</>}
+          </div>}
         </div>
       )}
 
       {/* ── STEP 4: Checker → Accounts ── */}
-      {cn.isChecker && cn.cnStatus === "RsmApproved" && (
+      {cn.isChecker && (cn.cnStatus === "RsmApproved" || cn.cnStatus === "AccountsRevision") && (
         <div style={actionBox}>
           <button disabled={busy || !cn.canSendToAccounts}
             onClick={() => {
@@ -237,7 +270,7 @@ export default function CnPanel({ proposalId, activityId, instance, refreshKey, 
               act(() => cnSendToAccounts(activityId, instance), "Sent to Accounts");
             }}
             style={btn("#166534", busy || !cn.canSendToAccounts)}>
-            {busy ? "Sending…" : "📧 Send to Accounts for CN"}
+            {busy ? "Sending…" : cn.cnStatus === "AccountsRevision" ? "📧 Re-send to Accounts" : "📧 Send to Accounts for CN"}
           </button>
           <span style={{ fontSize: 11, color: "#64748b", marginLeft: 8 }}>
             {cn.canSendToAccounts ? `to ${cn.accountsEmails.join(", ")} · BGauss invoice + vendor invoices + photos attached`

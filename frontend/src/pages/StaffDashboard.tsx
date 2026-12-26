@@ -1,24 +1,34 @@
 // src/pages/StaffDashboard.tsx
 // Staff (RSM / TSM / Commando / ZSM) view of their team's proposals.
-// Mirrors DealerDashboard's Post-Activity (Photos / Invoices / History) exactly,
-// and opens proposals in a DealerDashboard-style read+log modal (not the
-// Approver's edit/approve/reject modal — staff can view + log actuals only).
+// Post-Activity (Photos / Invoices / History) is IDENTICAL to ApproverDashboard:
+// the History table is the shared <DailyHistoryPanel/> (17 columns + TOTAL + Avg Per Canopy).
+// Staff can view + log actuals only (no edit / approve / reject).
 //
 // CN (Credit Note): each approved activity's Post-Activity section shows the
 // Credit Note panel. RSM → Approve / Reject CN. RSM/TSM/Commando → upload the
 // dealer's invoice in BGauss's name. A banner lists CNs awaiting the RSM.
 //
 // Data: GET /api/proposals/my-team-proposals → ProposalResponse[]
-// (all proposals of dealers mapped to this person in Dealer Mapping).
 
-import { useState, useMemo, useEffect, useCallback } from "react";
+import { useState, useMemo, useEffect, useCallback, type CSSProperties } from "react";
+import { MediaStack, MediaLightbox, type MediaItem } from "../components/MediaGallery"; // [BTL-2026-12-15]
+import DownloadReportButton from "../components/DownloadReportButton";               // [BTL-2026-12-15]
+import MultiSelectFilter, { type MsOption } from "../components/MultiSelectFilter";
+import { proposalExportColumns, proposalExportRows } from "../utils/proposalExport";
 import { useNavigate } from "react-router-dom";
 import type { DealerLoginResponse } from "../services/dealerAuthService";
 import { getDealerToken } from "../services/dealerAuthService";
 import { API_BASE_URL } from "../authConfig";
 import type { ProposalResponse } from "../services/proposalService";
 import CnPanel from "../components/CnPanel";
+import { activityPaApproval, activityPostDone, PaBadge, paDetail, PA_LABEL } from "../components/PostActivityApproval";   // [BTL-2026-12-10]
+import RoleStatusBoard, { stageMatch, type Stage } from "../components/RoleStatusBoard";   // [BTL-2026-12-12]
+import { ActualBudgetInput, MissingInfoModal, missingFromForm, budgetsFrom, budgetPayload, type MissingItem, ForfeitControl, readApiError } from "../components/PostActivityChecks";   // [BTL-2026-12-15] forfeit
 import { fetchCnReport, type CnReportRow } from "../services/cnService";
+import DailyHistoryPanel, {
+  LmsSummaryChips, parseDailyData, applyDailyChange, rebuildDaily, type DailyEntry,
+} from "../components/DailyHistoryPanel";
+import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-11-02]
 import "./DealerDashboard.css";
 
 // ─── Formatters ───────────────────────────────────────────────────────────
@@ -33,7 +43,12 @@ const fmtDate = (iso: string | null | undefined) => {
 };
 const API_BASE = (API_BASE_URL ?? "").replace(/\/$/, "");
 
-// ─── GPS helper (same as DealerDashboard) ──────────────────────────────────
+// [BTL-2026-12-15] list helper for the media gallery (prev/next)
+const toGallery = (arr: Array<{fileUrl:string;fileName:string;fileType:string|null}>): MediaItem[] =>
+  arr.map((m) => ({ url: m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`, name: m.fileName, type: m.fileType }));
+const resolveUrl = (u: string) => (u.startsWith("http") ? u : `${API_BASE}${u}`);
+
+// ─── GPS helper ────────────────────────────────────────────────────────────
 function captureGeo(): Promise<{ lat: number; lng: number } | null> {
   return new Promise((resolve) => {
     if (!("geolocation" in navigator)) { resolve(null); return; }
@@ -45,12 +60,10 @@ function captureGeo(): Promise<{ lat: number; lng: number } | null> {
   });
 }
 const mapsUrl = (lat: number, lng: number) => `https://maps.google.com/?q=${lat},${lng}`;
-const DEFAULT_PLAN_PER_SETUP = 35;
 // Local-date ISO (no UTC shift — toISOString() can roll back a day in IST)
 const isoLocal = (d: Date) =>
   `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-// Post-Activity actual dates: proposal month + next month only (local dates, no UTC shift).
-// e.g. September 2026 -> 2026-09-01 .. 2026-10-31; December 2026 -> 2026-12-01 .. 2027-01-31
+// Post-Activity actual dates: proposal month + next month only.
 const MONTHS = ["January","February","March","April","May","June","July","August","September","October","November","December"];
 function getActualDateRange(month?: string | null, year?: string | number | null) {
   const mi = MONTHS.indexOf((month ?? "").trim());
@@ -99,28 +112,11 @@ function MediaViewer({ url, name, type, onClose }: { url: string; name: string; 
 
 // ─── Types ──────────────────────────────────────────────────────────────────
 interface ProofMedia { id: string; fileUrl: string; fileName: string; fileType: string; capturedAt: string; latitude?: number | null; longitude?: number | null; }
-interface DailyEntry {
-  date: string; setupCount: number;
-  enquiryPlanned: number; enquiryActual: number;
-  testDrivePlanned: number; testDriveActual: number;
-  bookingActual: number; retailActual: number; leadsPunched: number;
-}
 interface ActualEntry {
   actualStartDate: string; actualEndDate: string;
   mediaFile: File | null; mediaFileUrl: string | null; mediaFileName: string | null; mediaFileType: string | null;
   uploading: boolean; proofUploading: boolean; invoiceUploading: boolean;
   proofMedia: ProofMedia[]; invoiceMedia: ProofMedia[]; dailyEntries: DailyEntry[];
-}
-
-function buildDailyEntries(start?: string | null, end?: string | null): DailyEntry[] {
-  if (!start || !end) return [];
-  const entries: DailyEntry[] = [];
-  const s = new Date(start), e = new Date(end), today = new Date();
-  const cap = e < today ? e : today;
-  for (const d = new Date(s); d <= cap; d.setDate(d.getDate() + 1)) {
-    entries.push({ date: isoLocal(d), setupCount: 0, enquiryPlanned: 0, enquiryActual: 0, testDrivePlanned: 0, testDriveActual: 0, bookingActual: 0, retailActual: 0, leadsPunched: 0 });
-  }
-  return entries;
 }
 
 // ─── KPI Card ───────────────────────────────────────────────────────────────
@@ -147,6 +143,24 @@ const StatusPill = ({ status }: { status: string }) => {
 type ActiveFilter = "All" | "Pending" | "Approved" | "Rejected" | "NeedsRevision";
 
 // ═══════════════════════════════════════════════════════════════════════════
+// [BTL-2026-12-15] people filters
+type PplKey = "dealer" | "rsm" | "tsm" | "commando";
+const PPL_KEYS: PplKey[] = ["dealer", "rsm", "tsm", "commando"];
+const PPL_LABEL: Record<PplKey, string> = { dealer: "Dealer", rsm: "RSM", tsm: "TSM", commando: "Commando" };
+const pplVal = (p: ProposalResponse, k: PplKey): string =>
+  String((k === "dealer" ? p.dealerName : k === "rsm" ? p.rsmName : k === "tsm" ? (p as any).tsmName : p.commandoName) ?? "")
+    .replace(/\s+/g, " ").trim();
+
+// [BTL-2026-12-21] Credit Note KPI cards
+type CnKey = "rsmPending" | "rsmApproved" | "rsmRejected" | "accounts" | "processed";
+const CN_CARDS: { key: CnKey; label: string; icon: string; color: string; bg: string; hint: string; statuses: string[] }[] = [
+  { key: "rsmPending",  label: "RSM Pending",   icon: "⏳", color: "#d97706", bg: "#fffbeb", hint: "sent for RSM approval", statuses: ["SentForRsmApproval"] },
+  { key: "rsmApproved", label: "RSM Approved",  icon: "✓",  color: "#16a34a", bg: "#f0fdf4", hint: "approved by RSM",       statuses: ["RsmApproved"] },
+  { key: "rsmRejected", label: "RSM Rejected",  icon: "✕",  color: "#dc2626", bg: "#fef2f2", hint: "sent back by RSM",      statuses: ["RsmRejected"] },
+  { key: "accounts",    label: "With Accounts", icon: "🏦", color: "#2563eb", bg: "#eff6ff", hint: "sent to / with Accounts", statuses: ["SentToAccounts", "CnPending", "AccountsRevision", "AccountsRejected"] },
+  { key: "processed",   label: "CN Processed",  icon: "🧾", color: "#0f766e", bg: "#f0fdfa", hint: "credit note issued",    statuses: ["CnProcessed", "CnCleared"] },
+];
+
 export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }) {
   const navigate = useNavigate();
   const isRsm = (staff.role ?? "").toUpperCase() === "RSM";
@@ -156,10 +170,20 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [fetchError, setFetchError] = useState<string | null>(null);
   const [toast, setToast] = useState<{ msg: string; ok: boolean } | null>(null);
 
-  const [activeFilter, setActiveFilter] = useState<ActiveFilter>("All");
-  const [monthFilter, setMonthFilter] = useState("All");
-  const [yearFilter, setYearFilter] = useState("All");
+  // [BTL-2026-12-15] Status / Month / Year are multi-select too (empty array = all)
+  const [statusF, setStatusF] = useState<string[]>([]);
+  const activeFilter: ActiveFilter = statusF.length === 1 ? statusF[0] as ActiveFilter : "All";   // for the KPI card highlight
+  const setActiveFilter = (f: ActiveFilter) => setStatusF(f === "All" ? [] : [f]);
+  // [BTL-2026-12-12] status-tracker filter · Actual Budget inputs · missing-details popup
+  const [stage, setStage] = useState<Stage>("");
+  const [actualBudgets, setActualBudgets] = useState<Record<string, string>>({});
+  const [missingPopup, setMissingPopup] = useState<MissingItem[] | null>(null);
+  const [monthF, setMonthF] = useState<string[]>([MONTHS[new Date().getMonth()]]);   // [BTL-2026-10-26c] default = current month
+  const [yearF, setYearF] = useState<string[]>([String(new Date().getFullYear())]);
   const [search, setSearch] = useState("");
+  // [BTL-2026-12-15] multi-select people filters (empty = all)
+  const [ppl, setPpl] = useState<Record<PplKey, string[]>>({ dealer: [], rsm: [], tsm: [], commando: [] });
+  const setPplKey = (k: PplKey) => (v: string[]) => setPpl((s) => ({ ...s, [k]: v }));
 
   const [selected, setSelected] = useState<ProposalResponse | null>(null);
   const [actualsData, setActualsData] = useState<Record<string, ActualEntry>>({});
@@ -168,15 +192,20 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   const [openActualsPanel, setOpenActualsPanel] = useState<Record<string, "photos" | "invoices" | "history">>({});
   const toggleActualsPanel = (activityId: string, panel: "photos" | "invoices" | "history") =>
     setOpenActualsPanel((prev) => ({ ...prev, [activityId]: prev[activityId] === panel ? (undefined as any) : panel }));
-  const [mediaViewer, setMediaViewer] = useState<{ url: string; name: string; type: string } | null>(null);
+  const [mediaViewer, setMediaViewer] = useState<{ url: string; name: string; type: string; list?: MediaItem[] } | null>(null);
 
   // ── CN: activities waiting for action by this staff member ──────────────────
-  const [cnAwaitingRsm, setCnAwaitingRsm] = useState<CnReportRow[]>([]);
-  const [cnAwaitingInvoice, setCnAwaitingInvoice] = useState<CnReportRow[]>([]);
+  const [cnAll, setCnAll] = useState<CnReportRow[]>([]);   // [BTL-2026-12-21] every CN row this login can see
+  const [cnView, setCnView] = useState<CnKey | null>(null);
+  const [cnViewTouched, setCnViewTouched] = useState(false);
+
+  // [BTL-2026-11-30] Maker edit: Pending + not yet forwarded to the Final Approver, or sent back (NeedsRevision)
+  const canEdit = (p: ProposalResponse) =>
+    p.status === "NeedsRevision" || p.status === "Pending";   // [BTL-2026-12-12] until the final decision
 
   const showToast = (msg: string, ok: boolean) => { setToast({ msg, ok }); setTimeout(() => setToast(null), 3500); };
 
-  // ── Load: /api/proposals/my-team-proposals must return ProposalResponse[] ──
+  // ── Load ────────────────────────────────────────────────────────────────────
   const loadProposals = useCallback(async () => {
     setLoading(true); setFetchError(null);
     try {
@@ -200,27 +229,38 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
 
   const loadCnPending = useCallback(async () => {
     try {
-      const [rsm, inv] = await Promise.all([
-        fetchCnReport({ status: "SentForRsmApproval" }),
-        fetchCnReport({ status: "RsmApproved" }),
-      ]);
-      setCnAwaitingRsm(rsm);
-      setCnAwaitingInvoice(inv.filter((r) => !r.hasFinalInvoice));
+      setCnAll(await fetchCnReport({}));
     } catch { /* banner is informational — ignore */ }
   }, []);
 
   useEffect(() => { loadProposals(); loadCnPending(); }, [loadProposals, loadCnPending]);
 
   // ── Filters ────────────────────────────────────────────────────────────────
-  const months = useMemo(() => ["All", ...Array.from(new Set(proposals.map((p) => p.month))).sort()], [proposals]);
-  const years = useMemo(() => ["All", ...Array.from(new Set(proposals.map((p) => (p as any).year).filter(Boolean))).sort()], [proposals]);
+  const months = useMemo(() => { const s = new Set([...proposals.map((p) => p.month), MONTHS[new Date().getMonth()]]); return ["All", ...MONTHS.filter((m) => s.has(m))]; }, [proposals]);
+  const years = useMemo(() => ["All", ...Array.from(new Set([...proposals.map((p) => String((p as any).year ?? "")).filter(Boolean), String(new Date().getFullYear())])).sort()], [proposals]);
 
-  const baseFiltered = useMemo(() => proposals.filter((p) => {
-    if (activeFilter !== "All" && p.status !== activeFilter) return false;
-    if (monthFilter !== "All" && p.month !== monthFilter) return false;
-    if (yearFilter !== "All" && (p as any).year !== yearFilter) return false;
+  // [BTL-2026-12-15] period/status first, then the Dealer/RSM/TSM/Commando checkboxes
+  const periodFiltered = useMemo(() => proposals.filter((p) => {
+    if (statusF.length && !statusF.includes(p.status)) return false;
+    if (stage && !stageMatch(p, stage)) return false;   // [BTL-2026-12-12]
+    if (monthF.length && !monthF.includes(p.month)) return false;
+    if (yearF.length && !yearF.includes(String((p as any).year ?? ""))) return false;
     return true;
-  }), [proposals, activeFilter, monthFilter, yearFilter]);
+  }), [proposals, statusF, stage, monthF, yearF]);
+  const matchPpl = useCallback((p: ProposalResponse, skip?: PplKey) =>
+    PPL_KEYS.every((k) => k === skip || ppl[k].length === 0 || ppl[k].includes(pplVal(p, k))), [ppl]);
+  const baseFiltered = useMemo(() => periodFiltered.filter((p) => matchPpl(p)), [periodFiltered, matchPpl]);
+  const pplOptions = useMemo(() => {
+    const out = {} as Record<PplKey, MsOption[]>;
+    for (const k of PPL_KEYS) {
+      const m = new Map<string, number>();
+      for (const p of periodFiltered) if (matchPpl(p, k)) { const v = pplVal(p, k); if (v) m.set(v, (m.get(v) ?? 0) + 1); }
+      for (const v of ppl[k]) if (!m.has(v)) m.set(v, 0);   // keep ticked items visible
+      out[k] = Array.from(m, ([value, count]) => ({ value, count })).sort((a, b) => a.value.localeCompare(b.value));
+    }
+    return out;
+  }, [periodFiltered, matchPpl, ppl]);
+  const pplActive = PPL_KEYS.some((k) => ppl[k].length > 0);
 
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
@@ -228,8 +268,34 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     return baseFiltered.filter((p) => [p.dealerName, p.month, p.location, p.status, p.tokenNumber, p.rsmName, (p as any).tsmName, p.commandoName].join(" ").toLowerCase().includes(q));
   }, [baseFiltered, search]);
 
-  const hasFilter = activeFilter !== "All" || monthFilter !== "All" || yearFilter !== "All";
-  const clearAll = () => { setActiveFilter("All"); setMonthFilter("All"); setYearFilter("All"); setSearch(""); };
+  const hasFilter = statusF.length > 0 || monthF.length > 0 || yearF.length > 0 || pplActive;
+  const clearAll = () => { setStage(""); setStatusF([]); setMonthF([]); setYearF([]); setSearch(""); setPpl({ dealer: [], rsm: [], tsm: [], commando: [] }); };
+  const countBy = (get: (p: ProposalResponse) => string) => {
+    const m = new Map<string, number>(); for (const p of proposals) { const v = get(p); m.set(v, (m.get(v) ?? 0) + 1); } return m;
+  };
+  const statusOpts: MsOption[] = useMemo(() => { const c = countBy((p) => p.status);
+    return [["Pending", "Pending"], ["Approved", "Approved"], ["Rejected", "Rejected"], ["NeedsRevision", "Needs Revision"]]
+      .map(([value, label]) => ({ value, label, count: c.get(value) ?? 0 })); }, [proposals]);
+  const monthOpts: MsOption[] = useMemo(() => { const c = countBy((p) => p.month);
+    return months.filter((m) => m !== "All").map((value) => ({ value, count: c.get(value) ?? 0 })); }, [proposals, months]);
+  const yearOpts: MsOption[] = useMemo(() => { const c = countBy((p) => String((p as any).year ?? ""));
+    return years.filter((y) => y !== "All").map((value) => ({ value, count: c.get(value) ?? 0 })); }, [proposals, years]);
+
+  // ── [BTL-2026-11-02] sorting + pagination — default order: newest first; click a header ▲ → ▼ → off ──
+  const sortedByDate = useMemo(() => [...filtered].sort((a, b) =>
+    new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime()), [filtered]);
+  const pTbl = useSortPage(sortedByDate, useMemo(() => ({
+    token:      (p: ProposalResponse) => p.tokenNumber ?? "",
+    dealer:     (p: ProposalResponse) => p.dealerName ?? "",
+    month:      (p: ProposalResponse) => (Number((p as any).year) || 0) * 100 + MONTHS.indexOf(p.month),
+    year:       (p: ProposalResponse) => Number((p as any).year) || null,
+    activities: (p: ProposalResponse) => p.activities.map((a) => a.activityType).join(", "),
+    budget:     (p: ProposalResponse) => p.totalBudget,
+    retail:     (p: ProposalResponse) => p.totalRetailTarget,
+    status:     (p: ProposalResponse) => p.status,
+    submitted:  (p: ProposalResponse) => p.createdAt ?? "",
+  }), []), { storageKey: "staff_proposals", pageSize: 25, resetOn: [statusF, monthF, yearF, search, ppl] });
+  const pSp = { sortKey: pTbl.sortKey, sortDir: pTbl.sortDir, onSort: pTbl.onSort };
 
   const src = hasFilter ? baseFiltered : proposals;
   const stats = useMemo(() => ({
@@ -242,7 +308,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     retail: src.reduce((s, p) => s + p.totalRetailTarget, 0),
   }), [src]);
 
-  // ── Post-Activity init (same shape as DealerDashboard) ──────────────────────
+  // ── Post-Activity init ──────────────────────────────────────────────────────
   const initActuals = useCallback((p: ProposalResponse) => {
     const init: Record<string, ActualEntry> = {};
     p.activities.forEach((a) => {
@@ -258,13 +324,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
         proofMedia: (a.mediaFiles ?? [])
           .filter((m) => m.fileType?.startsWith("image/") || m.fileType?.startsWith("video/"))
           .map((m) => ({ id: m.id, fileUrl: m.fileUrl, fileName: m.fileName, fileType: m.fileType, capturedAt: m.capturedAt ?? new Date().toISOString(), latitude: m.latitude ?? null, longitude: m.longitude ?? null })),
-        dailyEntries: (() => {
-          const serverDaily = (a as any).dailyData;
-          if (serverDaily) {
-            try { const parsed = JSON.parse(serverDaily) as DailyEntry[]; if (Array.isArray(parsed) && parsed.length > 0) return parsed; } catch {}
-          }
-          return buildDailyEntries(a.actualStartDate ?? a.startDate, a.actualEndDate ?? a.endDate);
-        })(),
+        dailyEntries: parseDailyData((a as any).dailyData, a.actualStartDate ?? a.startDate, a.actualEndDate ?? a.endDate),
       };
     });
     setActualsData(init);
@@ -290,16 +350,15 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     setActualsData((prev) => ({ ...prev, [id]: { ...prev[id], [key]: v } }));
 
   const setDailyField = (activityId: string, date: string, key: keyof DailyEntry, v: number) =>
-    setActualsData((prev) => ({ ...prev, [activityId]: { ...prev[activityId], dailyEntries: prev[activityId].dailyEntries.map((e) => (e.date === date ? { ...e, [key]: v } : e)) } }));
-
-  const rebuildDailyEntries = (activityId: string, startDate: string, endDate: string) => {
-    const fresh = buildDailyEntries(startDate, endDate);
     setActualsData((prev) => {
-      const existing = prev[activityId]?.dailyEntries ?? [];
-      const merged = fresh.map((ne) => existing.find((e) => e.date === ne.date) ?? ne);
-      return { ...prev, [activityId]: { ...prev[activityId], dailyEntries: merged } };
+      const acc = prev[activityId];
+      if (!acc) return prev;
+      return { ...prev, [activityId]: { ...acc, dailyEntries: applyDailyChange(acc.dailyEntries, date, key, v) } };
     });
-  };
+
+  const rebuildDailyEntries = (activityId: string, startDate: string, endDate: string) =>
+    setActualsData((prev) => ({ ...prev, [activityId]: { ...prev[activityId],
+      dailyEntries: rebuildDaily(prev[activityId]?.dailyEntries ?? [], startDate, endDate) } }));
 
   const toggleActuals = (activityId: string) => setOpenActualsId((prev) => (prev === activityId ? null : activityId));
 
@@ -391,8 +450,9 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     }
   };
 
-  // ── Save actuals — backend route is PATCH (PUT returned 405) ──────────────
-  const saveActuals = async () => {
+  // ── Save actuals — backend route is PATCH ──────────────────────────────────
+  useEffect(() => { setActualBudgets(selected ? budgetsFrom(selected.activities) : {}); }, [selected]);
+  const saveActuals = async (opts?: { skipCheck?: boolean }) => {
     if (!selected || actualsLoading) return;
     {
       const rng = getActualDateRange(selected.month, (selected as any).year);
@@ -407,6 +467,11 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
       });
       if (badOrder) { showToast(`"${badOrder.activityType}": Actual End cannot be before Actual Start.`, false); return; }
     }
+    // [BTL-2026-12-12] something missing → popup first (Go back / Save anyway & notify)
+    if (!opts?.skipCheck) {
+      const miss = missingFromForm(selected.activities as any, actualsData as any, actualBudgets);
+      if (miss.length) { setMissingPopup(miss); return; }
+    }
     setActualsLoading(true);
     try {
       const payload = selected.activities.map((a) => {
@@ -419,6 +484,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
           mediaFileName: d?.mediaFileName ?? null,
           mediaFileType: d?.mediaFileType ?? null,
           dailyData: d?.dailyEntries?.length ? JSON.stringify(d.dailyEntries) : null,
+          actualBudget: budgetPayload(actualBudgets[a.id]),   // [BTL-2026-12-12]
         };
       });
       const resp = await fetch(`${API_BASE}/api/proposals/${selected.id}/actuals`, {
@@ -438,6 +504,22 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
   };
 
   // ── Render ─────────────────────────────────────────────────────────────────
+  // [BTL-2026-12-21] (hooks — must stay above the early returns) CN cards follow the same Month / Year / Dealer filters as the proposals
+  // CN requests are usually for LAST month's activities, so the cards ignore Month / Year
+  // (the default "current month" would hide them) and follow only the Dealer filter.
+  const cnScoped = useMemo(() => cnAll.filter((r) => r.cnStatus !== "NotStarted"
+    && (ppl.dealer.length === 0 || ppl.dealer.includes(String(r.dealerName ?? "").replace(/\s+/g, " ").trim()))), [cnAll, ppl]);
+  const cnGroups = useMemo(() => {
+    const g = {} as Record<CnKey, CnReportRow[]>;
+    for (const c of CN_CARDS) g[c.key] = cnScoped.filter((r) => c.statuses.includes(r.cnStatus));
+    return g;
+  }, [cnScoped]);
+  const cnAwaitingInvoiceCount = cnGroups.rsmApproved.filter((r) => !r.hasFinalInvoice).length;
+  // open the RSM-pending list by itself when an RSM has something to approve (until they pick a card)
+  useEffect(() => {
+    if (!cnViewTouched && isRsm && cnGroups.rsmPending.length > 0) setCnView("rsmPending");
+  }, [cnGroups, isRsm, cnViewTouched]);
+
   if (loading) return (
     <div className="dash-loading"><div className="dash-spinner" /><p>Loading your team's proposals…</p></div>
   );
@@ -449,7 +531,8 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
     </div>
   );
 
-  const cnBannerRows = isRsm ? cnAwaitingRsm : [];
+  const th = (align: CSSProperties["textAlign"] = "center", extra: CSSProperties = {}): CSSProperties =>
+    ({ padding: "8px 6px", color: "#e2e8f0", textAlign: align, fontSize: 10, ...extra });
 
   return (
     <div className="dash-root">
@@ -458,7 +541,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
           {toast.ok ? "✓" : "✕"} {toast.msg}
         </div>
       )}
-      {mediaViewer && <MediaViewer {...mediaViewer} onClose={() => setMediaViewer(null)} />}
+      {mediaViewer && (() => { const list = mediaViewer.list?.length ? mediaViewer.list : [{ url: mediaViewer.url, name: mediaViewer.name, type: mediaViewer.type }]; return <MediaLightbox items={list} start={Math.max(0, list.findIndex(x => x.url === mediaViewer.url))} onClose={() => setMediaViewer(null)} />; })()}
 
       <div className="dash-header">
         <div>
@@ -468,7 +551,19 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
             {" · "}{proposals.length} proposal{proposals.length !== 1 ? "s" : ""} · {stats.approved} approved · {stats.pending} pending
           </p>
         </div>
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+          {/* [BTL-2026-12-15] own-team report: only the proposals this login can see, with the filters applied */}
+          <DownloadReportButton
+            filename={`BTL_${staff.role}_${staff.displayName}`}
+            title={`BTL Proposals — ${staff.displayName} (${staff.role})`}
+            subtitle={[monthF.length ? monthF.join(", ") : "All months", yearF.length ? yearF.join(", ") : "All years",
+              statusF.length ? statusF.join(", ") : "All statuses", search.trim() ? `search "${search.trim()}"` : "",
+              ...PPL_KEYS.filter((k) => ppl[k].length).map((k) => `${PPL_LABEL[k]}: ${ppl[k].join(", ")}`)].filter(Boolean).join(" · ")
+              + ` · ${filtered.length} proposals`}
+            columns={proposalExportColumns}
+            rows={proposalExportRows(filtered)}
+            label="⬇ Download Report"
+          />
           <button onClick={() => navigate("/cn-tracker")}
             style={{ background: "#1e3a5f", color: "#fff", border: "none", borderRadius: 8, padding: "10px 16px", fontSize: 13, fontWeight: 700, cursor: "pointer" }}>
             💳 CN Tracker
@@ -477,60 +572,75 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
         </div>
       </div>
 
-      {/* ══ CN — awaiting this RSM's approval ══ */}
-      {cnBannerRows.length > 0 && (
-        <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderLeft: "4px solid #f59e0b", borderRadius: 8, padding: "12px 16px", marginBottom: 14 }}>
-          <div style={{ fontWeight: 700, color: "#92400e", fontSize: 13, marginBottom: 8 }}>
-            💳 {cnBannerRows.length} Credit Note request{cnBannerRows.length !== 1 ? "s" : ""} awaiting your approval
+      {/* ══ [BTL-2026-12-21] Credit Notes — KPI cards + list (all months; follow the Dealer filter) ══ */}
+      {(
+        <div style={{ background: "#fff", border: "1px solid #e2e8f0", borderRadius: 12, padding: "14px 16px", marginBottom: 14 }}>
+          <div style={{ display: "flex", alignItems: "baseline", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
+            <span style={{ fontWeight: 800, color: "#0a2540", fontSize: 15 }}>💳 Credit Notes</span>
+            <span style={{ fontSize: 12, color: "#64748b" }}>post-activity approval status · all months{ppl.dealer.length ? " · selected dealers" : ""} · click a card to see its list</span>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-            {cnBannerRows.slice(0, 10).map((r) => (
-              <div key={r.activityId} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", background: "#fff", border: "1px solid #fde68a", borderRadius: 6, padding: "6px 10px", fontSize: 12 }}>
-                <span style={{ fontFamily: "monospace", color: "#1e3a5f", fontWeight: 600 }}>{r.tokenNumber}</span>
-                <span style={{ fontWeight: 600, color: "#0a2540" }}>{r.dealerName}</span>
-                <span style={{ color: "#6b7280" }}>{r.activityName} · {r.month} {r.year}</span>
-                <span style={{ color: "#374151" }}>Leads {r.actualLeads}/{r.approvedLeads} · Retail {r.actualRetail}/{r.approvedRetail}</span>
-                <button onClick={() => openActivity(r.proposalId, r.activityId)}
-                  style={{ marginLeft: "auto", background: "#f59e0b", color: "#fff", border: "none", borderRadius: 6, padding: "4px 12px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
-                  Review →
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10, marginBottom: 12 }}>
+            {CN_CARDS.map((c) => {
+              const rows = cnGroups[c.key];
+              const active = cnView === c.key;
+              return (
+                <button key={c.key} type="button" onClick={() => { setCnViewTouched(true); setCnView(active ? null : c.key); }}
+                  style={{ textAlign: "left", cursor: "pointer", background: active ? c.bg : "#fff",
+                    borderStyle: "solid", borderWidth: "4px 1px 1px 1px", borderColor: active ? c.color : `${c.color} #e2e8f0 #e2e8f0 #e2e8f0`, borderRadius: 10,
+                    padding: "10px 12px", boxShadow: active ? `0 0 0 2px ${c.color}22` : "0 1px 2px rgba(15,23,42,0.05)" }}>
+                  <div style={{ fontSize: 10, fontWeight: 800, letterSpacing: "0.05em", color: "#475569", textTransform: "uppercase" }}>{c.icon} {c.label}</div>
+                  <div style={{ fontSize: 26, fontWeight: 800, color: c.color, lineHeight: 1.2, marginTop: 4 }}>{rows.length}</div>
+                  <div style={{ fontSize: 11, color: "#64748b", minHeight: 15 }}>
+                    {c.key === "rsmApproved" && cnAwaitingInvoiceCount > 0 ? `${cnAwaitingInvoiceCount} waiting for dealer invoice`
+                      : c.key === "rsmPending" && isRsm && rows.length > 0 ? "awaiting your approval" : c.hint}
+                  </div>
                 </button>
+              );
+            })}
+          </div>
+          {cnView && (() => {
+            const c = CN_CARDS.find((x) => x.key === cnView)!;
+            const rows = cnGroups[cnView];
+            return (
+              <div style={{ border: `1px solid ${c.color}55`, background: c.bg, borderRadius: 10, padding: "10px 12px" }}>
+                <div style={{ fontWeight: 700, color: "#0a2540", fontSize: 13, marginBottom: 8 }}>
+                  {c.icon} {c.label} — {rows.length} activit{rows.length === 1 ? "y" : "ies"}
+                </div>
+                {rows.length === 0 && <div style={{ fontSize: 12, color: "#64748b" }}>Nothing here for the selected filters.</div>}
+                <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 340, overflowY: "auto" }}>
+                  {rows.slice(0, 50).map((r) => (
+                    <div key={r.activityId} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", background: "#fff",
+                      border: "1px solid #e2e8f0", borderRadius: 7, padding: "7px 10px", fontSize: 12 }}>
+                      <span style={{ fontFamily: "monospace", color: "#1e3a5f", fontWeight: 600 }}>{r.tokenNumber}</span>
+                      <span style={{ fontWeight: 600, color: "#0a2540" }}>{r.dealerName}</span>
+                      <span style={{ color: "#6b7280" }}>{r.activityName} · {r.month} {r.year}</span>
+                      <span style={{ color: "#374151" }}>Leads {r.actualLeads}/{r.approvedLeads} · Retail {r.actualRetail}/{r.approvedRetail}</span>
+                      {cnView === "rsmApproved" && !r.hasFinalInvoice && <span style={{ fontSize: 11, color: "#1e40af", background: "#dbeafe", borderRadius: 10, padding: "1px 8px", fontWeight: 600 }}>🧾 invoice pending</span>}
+                      {r.cnNumber && <span style={{ fontSize: 11, color: "#0f766e", fontWeight: 600 }}>CN {r.cnNumber}</span>}
+                      <button onClick={() => openActivity(r.proposalId, r.activityId)}
+                        style={{ marginLeft: "auto", background: c.color, color: "#fff", border: "none", borderRadius: 6, padding: "4px 12px", fontSize: 11, fontWeight: 700, cursor: "pointer" }}>
+                        {cnView === "rsmPending" && isRsm ? "Review →" : "Open →"}
+                      </button>
+                    </div>
+                  ))}
+                  {rows.length > 50 && <span style={{ fontSize: 11, color: "#475569" }}>+{rows.length - 50} more — open CN Tracker.</span>}
+                </div>
               </div>
-            ))}
-            {cnBannerRows.length > 10 && <span style={{ fontSize: 11, color: "#92400e" }}>+{cnBannerRows.length - 10} more — open CN Tracker.</span>}
-          </div>
-        </div>
-      )}
-
-      {/* ══ CN — RSM-approved, waiting for the BGauss-name invoice ══ */}
-      {cnAwaitingInvoice.length > 0 && (
-        <div style={{ background: "#eff6ff", border: "1px solid #bfdbfe", borderLeft: "4px solid #3b82f6", borderRadius: 8, padding: "10px 16px", marginBottom: 14, fontSize: 12, color: "#1e40af" }}>
-          <strong>🧾 {cnAwaitingInvoice.length} CN{cnAwaitingInvoice.length !== 1 ? "s" : ""} approved — waiting for the dealer's invoice in BGauss's name.</strong>{" "}
-          Follow up with the dealer, or upload it from Post-Activity → Credit Note:
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
-            {cnAwaitingInvoice.slice(0, 8).map((r) => (
-              <button key={r.activityId} onClick={() => openActivity(r.proposalId, r.activityId)}
-                style={{ background: "#fff", border: "1px solid #bfdbfe", color: "#1e40af", borderRadius: 6, padding: "3px 10px", fontSize: 11, fontWeight: 600, cursor: "pointer" }}>
-                {r.dealerName} · {r.activityName}
-              </button>
-            ))}
-          </div>
+            );
+          })()}
         </div>
       )}
 
       <div className="dash-filter-bar">
-        <select className="dash-filter-select" value={activeFilter} onChange={(e) => setActiveFilter(e.target.value as ActiveFilter)}>
-          <option value="All">All Statuses</option>
-          <option value="Pending">Pending</option>
-          <option value="Approved">Approved</option>
-          <option value="Rejected">Rejected</option>
-          <option value="NeedsRevision">Needs Revision</option>
-        </select>
-        <select className="dash-filter-select" value={monthFilter} onChange={(e) => setMonthFilter(e.target.value)}>
-          {months.map((m) => <option key={m} value={m}>{m === "All" ? "All Months" : m}</option>)}
-        </select>
-        <select className="dash-filter-select" value={yearFilter} onChange={(e) => setYearFilter(e.target.value)}>
-          {years.map((y) => <option key={y} value={y}>{y === "All" ? "All Years" : y}</option>)}
-        </select>
+        {/* [BTL-2026-12-15] every filter is a checkbox multi-select */}
+        <MultiSelectFilter label="Status" allLabel="All Statuses" options={statusOpts} selected={statusF} onChange={setStatusF} width={160} />
+        <MultiSelectFilter label="Month" allLabel="All Months" options={monthOpts} selected={monthF} onChange={setMonthF} width={160} />
+        <MultiSelectFilter label="Year" allLabel="All Years" options={yearOpts} selected={yearF} onChange={setYearF} width={130} />
+        {/* [BTL-2026-12-15] Dealer always; RSM / TSM / Commando only when there is more than one to choose */}
+        {PPL_KEYS.filter((k) => k === "dealer" || pplOptions[k].length > 1 || ppl[k].length > 0).map((k) => (
+          <MultiSelectFilter key={k} label={PPL_LABEL[k]} allLabel={`All ${PPL_LABEL[k]}s`}
+            options={pplOptions[k]} selected={ppl[k]} onChange={setPplKey(k)} width={k === "dealer" ? 220 : 170} />
+        ))}
         <div style={{ position: "relative", flex: "1 1 180px" }}>
           <input className="dash-search" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search dealer, RSM, TSM, token…" />
           {search && <button onClick={() => setSearch("")} style={{ position: "absolute", right: 8, top: "50%", transform: "translateY(-50%)", background: "none", border: "none", cursor: "pointer", color: "#94a3b8", fontSize: 14 }}>✕</button>}
@@ -547,6 +657,13 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
         <KpiCard label="🎯 Retail Target" value={String(stats.retail)} color="#7c3aed" />
         <KpiCard label="₹ Approved Budget" value={inrCompact(stats.budget)} color="#0369a1" />
       </div>
+      {/* [BTL-2026-12-12] status tracker (same statuses as Admin) + missing-details popup */}
+      {/* [BTL-2026-12-15] counts across ALL months (post-activity of last month is done this month);
+          clicking a card shows that list for all months */}
+      <RoleStatusBoard stage={stage} proposals={pplActive ? proposals.filter((p) => matchPpl(p)) : proposals}
+        onStage={(s) => { setStage(s); if (s) { setMonthF([]); setYearF([]); } }}/>
+      {missingPopup && <MissingInfoModal items={missingPopup} saving={actualsLoading} onBack={() => setMissingPopup(null)}
+        onSave={async () => { await saveActuals({ skipCheck: true }); setMissingPopup(null); }}/>}
 
       <div className="dash-section">
         <div className="dash-section-head">
@@ -559,14 +676,19 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
             <div className="dd-empty-sub">{proposals.length === 0 ? "No proposals found for your dealers yet." : "Try clearing your filters."}</div>
           </div>
         ) : (
-          <div className="dash-table-wrap">
+          <>
+          <Pager page={pTbl.page} pageSize={pTbl.pageSize} total={pTbl.total} onPage={pTbl.setPage} onPageSize={pTbl.setPageSize}/>
+          <div className="dash-table-wrap" id="staff-proposals-wrap">
             <table className="dash-table">
               <thead><tr>
-                <th>Token</th><th>Dealer</th><th>Month</th><th>Year</th>
-                <th>Activities</th><th>Budget</th><th>Retail</th><th>Status</th><th>Submitted</th><th>Action</th>
+                <SortTh k="token" label="Token" {...pSp}/><SortTh k="dealer" label="Dealer" {...pSp}/>
+                <SortTh k="month" label="Month" {...pSp}/><SortTh k="year" label="Year" {...pSp}/>
+                <SortTh k="activities" label="Activities" {...pSp}/><SortTh k="budget" label="Budget" {...pSp}/>
+                <SortTh k="retail" label="Retail" {...pSp}/><SortTh k="status" label="Status" {...pSp}/>
+                <SortTh k="submitted" label="Submitted" {...pSp}/><th>Action</th>
               </tr></thead>
               <tbody>
-                {[...filtered].sort((a, b) => new Date(b.createdAt ?? 0).getTime() - new Date(a.createdAt ?? 0).getTime()).map((p) => (
+                {pTbl.pageRows.map((p) => (
                   <tr key={p.id} style={{ cursor: "pointer", background: p.status === "NeedsRevision" ? "#fffbeb" : undefined }} onClick={() => openModal(p)}>
                     <td style={{ fontFamily: "monospace", fontSize: 11, color: "#1e3a5f", fontWeight: 600 }}>{p.tokenNumber ?? "—"}</td>
                     <td style={{ fontWeight: 600 }}>{p.dealerName}<div style={{ fontSize: 11, color: "#6b7280", fontWeight: 400 }}>{p.location}, {p.state}</div></td>
@@ -581,36 +703,52 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                     <td><StatusPill status={p.status} /></td>
                     <td style={{ fontSize: 11, color: "#6b7280" }}>{fmtDate(p.createdAt)}</td>
                     <td onClick={(e) => e.stopPropagation()}>
-                      <button onClick={() => openModal(p)} className="dd-view-btn">View</button>
+                      <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                        <button onClick={() => openModal(p)} className="dd-view-btn">View</button>
+                        {canEdit(p) && (
+                          <button onClick={() => navigate(`/staff-proposal?edit=${p.id}`)} className="dd-view-btn"
+                            title="Edit before the Checker forwards it to the Final Approver"
+                            style={{ background: "#f59e0b", borderColor: "#f59e0b", color: "#fff" }}>✏ Edit</button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          {pTbl.total > pTbl.pageSize && <Pager page={pTbl.page} pageSize={pTbl.pageSize} total={pTbl.total} onPage={pTbl.setPage} onPageSize={pTbl.setPageSize} scrollTo="#staff-proposals-wrap"/>}
+          </>
         )}
       </div>
 
       {/* ══ PROPOSAL DETAIL MODAL — view + Post-Activity + CN, no edit/approve/reject ══ */}
       {selected && (
         <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.52)", zIndex: 1000, overflowY: "auto", padding: "20px 12px" }} onClick={(e) => { if (e.target === e.currentTarget) closeModal(); }}>
-          <div style={{ background: "#fff", borderRadius: 14, maxWidth: 940, margin: "0 auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)", overflow: "hidden" }}>
+          <div style={{ background: "#fff", borderRadius: 14, maxWidth: 1280, margin: "0 auto", boxShadow: "0 20px 60px rgba(0,0,0,0.3)", overflow: "hidden" }}>
             <div style={{ background: "#0a2540", padding: "18px 24px", display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
               <div style={{ flex: 1 }}>
                 <div style={{ color: "rgba(255,255,255,0.5)", fontSize: 10, textTransform: "uppercase", letterSpacing: "0.5px", marginBottom: 2 }}>{selected.tokenNumber}</div>
                 <div style={{ color: "#fff", fontWeight: 700, fontSize: 16 }}>{selected.dealerName} · {selected.month} {(selected as any).year ?? ""}</div>
               </div>
               <StatusPill status={selected.status} />
+              {canEdit(selected) && (
+                <button onClick={() => navigate(`/staff-proposal?edit=${selected.id}`)}
+                  title="Correct a mistake before the Checker forwards it to the Final Approver"
+                  style={{ background: "#f59e0b", color: "#fff", border: "none", borderRadius: 7, padding: "6px 14px", fontSize: 12, fontWeight: 700, cursor: "pointer" }}>✏ Edit</button>
+              )}
               <button onClick={closeModal} style={{ background: "rgba(255,255,255,0.12)", border: "none", color: "#fff", borderRadius: 8, width: 32, height: 32, display: "flex", alignItems: "center", justifyContent: "center", cursor: "pointer", fontSize: 16 }}>✕</button>
             </div>
 
             <div style={{ padding: "20px 24px 24px" }}>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(2,1fr)", gap: 10, marginBottom: 16 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(200px,1fr))", gap: 10, marginBottom: 16 }}>
                 {([
                   ["Location", selected.location], ["State", selected.state],
                   ["Month", selected.month], ["Year", (selected as any).year ?? "—"],
-                  ["RSM", selected.rsmName], ["TSM", (selected as any).tsmName ?? "—"],
-                  ["Commando", selected.commandoName ?? "—"], ["Type", selected.type],
+                  ["RSM", selected.rsmName], ["TSM", (selected as any).tsmName || "—"],
+                  ["Commando", selected.commandoName || "—"],
+                  ["Submitted By", selected.submittedByDisplayName || selected.submittedBy || "—"],
+                  ["Eligibility", selected.eligibility], ["Type", selected.type],
                   ["Total Budget", "₹" + Math.round(selected.totalBudget).toLocaleString("en-IN")],
                   ["Retail Target", String(selected.totalRetailTarget)],
                 ] as [string, string][]).map(([label, value]) => (
@@ -634,62 +772,96 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
 
               <div style={{ fontWeight: 700, fontSize: 13, color: "#0a2540", marginBottom: 8 }}>Activities ({selected.activities.length})</div>
 
+              {/* Activities — same columns as Dealer / Approver view */}
               {selected.activities.length > 0 && (
                 <div style={{ overflowX: "auto", border: "1px solid #e2e8f0", borderRadius: 10, marginBottom: 16 }}>
-                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 900 }}>
+                  <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 1100 }}>
                     <thead>
                       <tr style={{ background: "#0a2540" }}>
-                        <th style={{ padding: "8px 8px", color: "#e2e8f0", textAlign: "left", fontSize: 10 }}>#</th>
-                        <th style={{ padding: "8px 8px", color: "#e2e8f0", textAlign: "left", fontSize: 10, minWidth: 120 }}>Activity Name</th>
-                        <th style={{ padding: "8px 6px", color: "#e2e8f0", textAlign: "center", fontSize: 10 }}>Type</th>
-                        <th style={{ padding: "8px 6px", color: "#e2e8f0", textAlign: "center", fontSize: 10 }}>Lead</th>
-                        <th style={{ padding: "8px 6px", color: "#e2e8f0", textAlign: "center", fontSize: 10 }}>Retail</th>
-                        <th style={{ padding: "8px 8px", color: "#e2e8f0", textAlign: "center", fontSize: 10 }}>Dates</th>
-                        <th style={{ padding: "8px 6px", color: "#e2e8f0", textAlign: "right", fontSize: 10 }}>Budget (₹)</th>
-                        {selected.status === "Approved" && <th style={{ padding: "8px 8px", color: "#6ee7b7", textAlign: "center", fontSize: 10 }}>Post-Activity / CN</th>}
+                        <th style={th("left", { padding: "8px 8px" })}>#</th>
+                        <th style={th("left", { padding: "8px 8px", minWidth: 120 })}>Activity Name</th>
+                        <th style={th()}>Type</th>
+                        <th style={th("left", { padding: "8px 8px" })}>Subcategory</th>
+                        <th style={th()}>QTY</th>
+                        <th style={th()}>Lead</th>
+                        <th style={th()}>Sales%</th>
+                        <th style={th()}>Retail</th>
+                        <th style={th("center", { padding: "8px 8px" })}>Dates</th>
+                        <th style={th("right")}>Budget (₹)</th>
+                        <th style={th("right")}>Add. Budget</th>
+                        <th style={th()}>BGauss%</th>
+                        <th style={th("right")}>BGauss Amt</th>
+                        <th style={th("right")}>Total (₹)</th>
+                        <th style={th()}>CAC</th>
+                        <th style={th()}>CPL</th>
+                        <th style={th()}>Media</th>
+                        {selected.status === "Approved" && <th style={th("center", { padding: "8px 8px", color: "#6ee7b7" })}>Post-Activity / CN</th>}
                       </tr>
                     </thead>
                     <tbody>
-                      {selected.activities.map((a, ai) => (
-                        <tr key={a.id} style={{ background: ai % 2 === 0 ? "#fff" : "#f8fafc", borderBottom: "1px solid #f1f5f9" }}>
-                          <td style={{ padding: "8px 10px", color: "#6b7280", fontSize: 11, fontWeight: 700 }}>{String.fromCharCode(65 + ai)}</td>
-                          <td style={{ padding: "7px 8px", fontWeight: 700, color: "#0a2540", fontSize: 11 }}>{a.activityType}</td>
-                          <td style={{ padding: "7px 6px", textAlign: "center" }}>
-                            {a.category && <span style={{ fontSize: 9, fontWeight: 700, padding: "2px 6px", borderRadius: 3, background: a.category === "ATL" ? "#eff6ff" : "#dcfce7", color: a.category === "ATL" ? "#1e40af" : "#166534" }}>{a.category}</span>}
-                          </td>
-                          <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11 }}>{a.leadTarget}</td>
-                          <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11 }}>{a.retailTarget}</td>
-                          <td style={{ padding: "7px 8px", fontSize: 10, color: "#374151", whiteSpace: "nowrap" }}>{fmtDate(a.startDate)}<br />→ {fmtDate(a.endDate)}</td>
-                          <td style={{ padding: "7px 6px", textAlign: "right", fontWeight: 600, color: "#0a2540", fontSize: 11 }}>₹{Math.round(a.budget || 0).toLocaleString("en-IN")}</td>
-                          {selected.status === "Approved" && (
-                            <td style={{ padding: "8px 10px", textAlign: "center" }}>
-                              <button onClick={() => toggleActuals(a.id)} style={{ background: openActualsId === a.id ? "#0a2540" : "#16a34a", color: "#fff", border: "none", borderRadius: 6, padding: "5px 12px", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap", display: "flex", alignItems: "center", gap: 4, margin: "0 auto" }}>
-                                📋 {openActualsId === a.id ? "Close ▲" : "Post-Activity ▼"}
-                              </button>
+                      {selected.activities.map((a, ai) => {
+                        const total = (a.budget || 0) + (a.additionalBudget || 0);
+                        const share = (a as any).bgaussShare || 100;
+                        const bgAmt = Math.round(total * share / 100);
+                        const cac = a.retailTarget > 0 ? Math.round(bgAmt / a.retailTarget) : 0;
+                        const cpl = a.leadTarget > 0 ? Math.round(bgAmt / a.leadTarget) : 0;
+                        return (
+                          <tr key={a.id} style={{ background: ai % 2 === 0 ? "#fff" : "#f8fafc", borderBottom: "1px solid #f1f5f9" }}>
+                            <td style={{ padding: "8px 10px", color: "#6b7280", fontSize: 11, fontWeight: 700 }}>{String.fromCharCode(65 + ai)}</td>
+                            <td style={{ padding: "7px 8px", fontWeight: 700, color: "#0a2540", fontSize: 11 }}>{a.activityType}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center" }}>
+                              {a.category && <span style={{ fontSize: 9, fontWeight: 700, padding: "2px 6px", borderRadius: 3, background: a.category === "ATL" ? "#eff6ff" : "#dcfce7", color: a.category === "ATL" ? "#1e40af" : "#166534" }}>{a.category}</span>}
                             </td>
-                          )}
-                        </tr>
-                      ))}
+                            <td style={{ padding: "7px 8px", fontSize: 11, color: "#374151" }}>{(a as any).subcategory || "—"}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11 }}>{(a as any).qty || 1}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11 }}>{a.leadTarget}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11, color: "#6b7280" }}>{(a as any).salesPercent || "—"}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11 }}>{a.retailTarget}</td>
+                            <td style={{ padding: "7px 8px", fontSize: 10, color: "#374151", whiteSpace: "nowrap" }}>{fmtDate(a.startDate)}<br />→ {fmtDate(a.endDate)}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "right", fontWeight: 600, color: "#0a2540", fontSize: 11 }}>₹{Math.round(a.budget || 0).toLocaleString("en-IN")}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "right", fontSize: 11, color: (a.additionalBudget || 0) > 0 ? "#f59e0b" : "#94a3b8" }}>
+                              {(a.additionalBudget || 0) > 0 ? `+₹${Math.round(a.additionalBudget || 0).toLocaleString("en-IN")}` : "—"}
+                            </td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11 }}>{share}%</td>
+                            <td style={{ padding: "7px 6px", textAlign: "right", fontWeight: 600, color: "#1e40af", fontSize: 11 }}>₹{bgAmt.toLocaleString("en-IN")}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "right", fontWeight: 700, color: "#0a2540", fontSize: 11 }}>₹{total.toLocaleString("en-IN")}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11, fontWeight: 700, color: cac > 4000 ? "#dc2626" : "#166534" }}>{cac > 0 ? `₹${cac.toLocaleString("en-IN")}` : "—"}{cac > 4000 ? " ⚠" : ""}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center", fontSize: 11, color: "#7c3aed" }}>{cpl > 0 ? `₹${cpl.toLocaleString("en-IN")}` : "—"}</td>
+                            <td style={{ padding: "7px 6px", textAlign: "center" }}>
+                              <MediaStack size={40} items={toGallery(a.mediaFiles ?? [])} />
+                            </td>
+                            {selected.status === "Approved" && (
+                              <td style={{ padding: "8px 10px", textAlign: "center" }}>
+                                <button onClick={() => toggleActuals(a.id)} style={{ background: openActualsId === a.id ? "#0a2540" : "#16a34a", color: "#fff", border: "none", borderRadius: 6, padding: "5px 12px", fontSize: 11, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap", display: "flex", alignItems: "center", gap: 4, margin: "0 auto" }}>
+                                  📋 {openActualsId === a.id ? "Close ▲" : "Post-Activity ▼"}
+                                </button>
+                              </td>
+                            )}
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
               )}
 
-              {/* ══ POST-ACTIVITY ACCORDION — same as DealerDashboard ══ */}
+              {/* ══ POST-ACTIVITY ACCORDION — same as ApproverDashboard ══ */}
               {selected.status === "Approved" && selected.activities.map((a) => {
                 const d = actualsData[a.id];
                 if (openActualsId !== a.id || !d) return null;
                 const range = getActualDateRange(selected.month, (selected as any).year);
                 const outOfRange = (v: string) => !!v && (v < range.min || v > range.max);
                 return (
-                  <div key={`actuals-${a.id}`} style={{ marginTop: 10, borderRadius: 10, overflow: "hidden", border: "2px solid #bbf7d0" }}>
+                  <div key={`actuals-${a.id}`} style={{ marginTop: 10, borderRadius: 10, overflow: "hidden", border: "2px solid #bbf7d0", background: "#f0fdf4" }}>
                     <div style={{ padding: "14px 20px" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8, flexWrap: "wrap" }}>
                         <span style={{ background: "#16a34a", color: "#fff", borderRadius: 4, padding: "2px 8px", fontSize: 11, fontWeight: 700 }}>📋 Post-Activity</span>
                         <span style={{ fontWeight: 700, fontSize: 14, color: "#0a2540" }}>{a.activityType}</span>
                         {a.category && <span style={{ fontSize: 10, fontWeight: 700, padding: "2px 8px", borderRadius: 3, background: a.category === "ATL" ? "#eff6ff" : "#dcfce7", color: a.category === "ATL" ? "#1e40af" : "#166534" }}>{a.category}</span>}
                         <span style={{ fontSize: 11, color: "#6b7280", marginLeft: "auto" }}>Planned: {fmtDate(a.startDate)} → {fmtDate(a.endDate)}</span>
                       </div>
+
+                      <LmsSummaryChips entries={d.dailyEntries} />
 
                       {(outOfRange(d.actualStartDate) || outOfRange(d.actualEndDate)) && (
                         <div style={{ background: "#fef2f2", border: "1px solid #fecaca", borderLeft: "4px solid #dc2626", borderRadius: 8, padding: "8px 12px", marginBottom: 10, fontSize: 12, color: "#991b1b" }}>
@@ -701,16 +873,36 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                           <label style={{ fontSize: 10, fontWeight: 700, color: "#374151", textTransform: "uppercase", letterSpacing: "0.04em", display: "block", marginBottom: 4 }}>Actual Start</label>
                           <input type="date" value={d.actualStartDate} min={range.min} max={range.max}
                             onChange={(e) => { const v = e.target.value; if (outOfRange(v)) { showToast(`Actual dates must be within ${range.label}.`, false); return; } setActualField(a.id, "actualStartDate", v); rebuildDailyEntries(a.id, v, d.actualEndDate); }}
-                            style={{ border: "1px solid #bbf7d0", borderRadius: 6, padding: "6px 9px", fontSize: 12, outline: "none", background: "#fff" }} />
+                            style={{ border: `1px solid ${outOfRange(d.actualStartDate) ? "#dc2626" : "#bbf7d0"}`, borderRadius: 6, padding: "6px 9px", fontSize: 12, outline: "none", background: "#fff" }} />
                         </div>
                         <div>
                           <label style={{ fontSize: 10, fontWeight: 700, color: "#374151", textTransform: "uppercase", letterSpacing: "0.04em", display: "block", marginBottom: 4 }}>Actual End</label>
                           <input type="date" value={d.actualEndDate} min={d.actualStartDate && !outOfRange(d.actualStartDate) ? d.actualStartDate : range.min} max={range.max}
                             onChange={(e) => { const v = e.target.value; if (outOfRange(v)) { showToast(`Actual dates must be within ${range.label}.`, false); return; } if (v && d.actualStartDate && v < d.actualStartDate) { showToast("Actual End cannot be before Actual Start.", false); return; } setActualField(a.id, "actualEndDate", v); rebuildDailyEntries(a.id, d.actualStartDate, v); }}
-                            style={{ border: "1px solid #bbf7d0", borderRadius: 6, padding: "6px 9px", fontSize: 12, outline: "none", background: "#fff" }} />
+                            style={{ border: `1px solid ${outOfRange(d.actualEndDate) ? "#dc2626" : "#bbf7d0"}`, borderRadius: 6, padding: "6px 9px", fontSize: 12, outline: "none", background: "#fff" }} />
                         </div>
+                        {/* [BTL-2026-12-15] Forfeit (dealer / team); undo is Admin-only on the Approver page */}
+                        <ForfeitControl activity={a}
+                          onForfeit={async (reason) => {
+                            const r = await fetch(`${API_BASE}/api/proposals/${selected!.id}/activities/${a.id}/forfeit`, {
+                              method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${staffJwt()}` },
+                              body: JSON.stringify({ reason }) });
+                            if (!r.ok) throw new Error(await readApiError(r));
+                            const u: ProposalResponse = await r.json();
+                            setProposals((prev) => prev.map((p) => (p.id === u.id ? u : p))); setSelected(u);
+                            showToast(`"${a.activityType}" forfeited.`, true);
+                          }}/>
+                        <ActualBudgetInput value={actualBudgets[a.id] ?? ""} approved={(a.budget || 0) + (a.additionalBudget || 0)}
+                          onChange={(v) => setActualBudgets((prev) => ({ ...prev, [a.id]: v }))}/>
                         <div style={{ fontSize: 10, color: "#6b7280", alignSelf: "center", lineHeight: 1.4 }}>Allowed:<br /><strong style={{ color: "#166534" }}>{range.label}</strong></div>
                         {(a.actualStartDate || a.actualEndDate) && <div style={{ fontSize: 11, color: "#166534", fontWeight: 600 }}>✓ {fmtDate(a.actualStartDate)} → {fmtDate(a.actualEndDate)}</div>}
+                        {/* [BTL-2026-12-10] post-activity approval status (RSM decision) */}
+                        {(()=>{ const s=activityPaApproval(a,activityPostDone(a)); const d=paDetail(a);
+                          return <div style={{ display:"flex",alignItems:"center",gap:6 }}>
+                            <span style={{ fontSize:10,color:"#6b7280",fontWeight:700,textTransform:"uppercase" }}>Approval</span>
+                            <PaBadge status={s} title={`${PA_LABEL[s]}${d?` ${d}`:""}`}/>
+                            {s==="Rejected"&&(a as any).cnRsmDecisionNote&&<span style={{ fontSize:11,color:"#991b1b" }}>{String((a as any).cnRsmDecisionNote)}</span>}
+                          </div>; })()}
 
                         <div style={{ display: "flex", gap: 7, marginLeft: "auto", flexWrap: "wrap", alignItems: "center" }}>
                           <button onClick={() => toggleActualsPanel(a.id, "photos")} style={{ display: "flex", alignItems: "center", gap: 5, background: openActualsPanel[a.id] === "photos" ? "#16a34a" : "#fff", color: openActualsPanel[a.id] === "photos" ? "#fff" : "#166534", border: "1.5px solid #16a34a", borderRadius: 7, padding: "5px 12px", fontSize: 12, fontWeight: 700, cursor: "pointer", whiteSpace: "nowrap" }}>
@@ -728,11 +920,10 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                             <span style={{ fontSize: 9, opacity: 0.7 }}>{openActualsPanel[a.id] === "history" ? "▲" : "▼"}</span>
                           </button>
                           <div style={{ width: "1px", height: 24, background: "#d1d5db", margin: "0 2px" }} />
-                          <button onClick={saveActuals} disabled={actualsLoading} style={{ background: "#16a34a", color: "#fff", border: "none", padding: "5px 16px", borderRadius: 7, fontWeight: 700, fontSize: 12, cursor: actualsLoading ? "not-allowed" : "pointer", opacity: actualsLoading ? 0.7 : 1, whiteSpace: "nowrap" }}>{actualsLoading ? "Saving…" : "💾 Save"}</button>
+                          <button onClick={() => saveActuals()} disabled={actualsLoading} style={{ background: "#16a34a", color: "#fff", border: "none", padding: "5px 16px", borderRadius: 7, fontWeight: 700, fontSize: 12, cursor: actualsLoading ? "not-allowed" : "pointer", opacity: actualsLoading ? 0.7 : 1, whiteSpace: "nowrap" }}>{actualsLoading ? "Saving…" : "💾 Save"}</button>
                           <button onClick={() => { setOpenActualsId(null); setOpenActualsPanel((prev) => ({ ...prev, [a.id]: undefined as any })); }} style={{ background: "#f1f5f9", color: "#374151", border: "1px solid #e2e8f0", padding: "5px 10px", borderRadius: 7, fontSize: 12, cursor: "pointer" }}>✕</button>
                         </div>
                       </div>
-
 
                       {openActualsPanel[a.id] === "photos" && (
                         <div style={{ background: "#fff", border: "1px solid #bbf7d0", borderRadius: 9, padding: "12px 14px", marginBottom: 10 }}>
@@ -749,11 +940,11 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                           ) : (
                             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                               {d.proofMedia.map((m, pi) => {
-                                const url = m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`;
+                                const url = resolveUrl(m.fileUrl);
                                 const uploadTime = new Date(m.capturedAt).toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit", hour12: true });
                                 return (
                                   <div key={m.id} style={{ display: "flex", alignItems: "center", gap: 8, background: "#f0fdf4", border: "1px solid #bbf7d0", borderRadius: 7, padding: "6px 10px" }}>
-                                    <div style={{ width: 38, height: 38, flexShrink: 0, borderRadius: 5, overflow: "hidden", background: "#dcfce7", border: "1px solid #bbf7d0", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType })}>
+                                    <div style={{ width: 38, height: 38, flexShrink: 0, borderRadius: 5, overflow: "hidden", background: "#dcfce7", border: "1px solid #bbf7d0", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center" }} onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType, list: toGallery(d.proofMedia) })}>
                                       {isImage(m.fileType) ? <img src={url} alt={m.fileName} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : isVideo(m.fileType) ? <video src={url} muted style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <span style={{ fontSize: 20 }}>{mediaIcon(m.fileType)}</span>}
                                     </div>
                                     <div style={{ flex: 1, minWidth: 0 }}>
@@ -761,7 +952,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                                       <div style={{ fontSize: 10, color: "#6b7280", marginTop: 1 }}>🕐 {uploadTime}{m.latitude != null && m.longitude != null && <a href={mapsUrl(m.latitude!, m.longitude!)} target="_blank" rel="noreferrer" onClick={(e) => e.stopPropagation()} style={{ marginLeft: 8, color: "#16a34a", textDecoration: "none", fontWeight: 600, fontSize: 10 }}>📍 GPS</a>}{(m.latitude == null || m.longitude == null) && <span style={{ marginLeft: 8, color: "#9ca3af", fontSize: 10 }}>No GPS</span>}</div>
                                     </div>
                                     <div style={{ display: "flex", gap: 5, flexShrink: 0 }}>
-                                      <button type="button" onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType })} style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e40af", borderRadius: 5, padding: "3px 7px", fontSize: 10, fontWeight: 600, cursor: "pointer" }}>View</button>
+                                      <button type="button" onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType, list: toGallery(d.proofMedia) })} style={{ background: "#eff6ff", border: "1px solid #bfdbfe", color: "#1e40af", borderRadius: 5, padding: "3px 7px", fontSize: 10, fontWeight: 600, cursor: "pointer" }}>View</button>
                                       <button type="button" onClick={() => removeProof(a.id, m.id)} style={{ background: "#fee2e2", border: "none", color: "#991b1b", borderRadius: 5, padding: "3px 7px", fontSize: 10, fontWeight: 600, cursor: "pointer" }}>✕</button>
                                     </div>
                                   </div>
@@ -787,7 +978,7 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                           ) : (
                             <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                               {d.invoiceMedia.map((inv, ii) => {
-                                const url = inv.fileUrl.startsWith("http") ? inv.fileUrl : `${API_BASE}${inv.fileUrl}`;
+                                const url = resolveUrl(inv.fileUrl);
                                 const icon = inv.fileType?.includes("pdf") ? "📄" : inv.fileType?.startsWith("image/") ? "🖼" : "📎";
                                 return (
                                   <div key={inv.id} style={{ display: "flex", alignItems: "center", gap: 8, background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: 7, padding: "6px 10px" }}>
@@ -806,114 +997,20 @@ export default function StaffDashboard({ staff }: { staff: DealerLoginResponse }
                         </div>
                       )}
 
+                      {/* ══ HISTORY PANEL — same columns as ApproverDashboard ══ */}
                       {openActualsPanel[a.id] === "history" && d.actualStartDate && d.actualEndDate && (
-                        <div style={{ background: "#fff", border: "1px solid #e2e8f0", borderRadius: 9, overflow: "hidden", marginBottom: 10 }}>
-                          <div style={{ background: "#0a2540", padding: "9px 14px", display: "flex", alignItems: "center", gap: 10 }}>
-                            <span style={{ color: "#fff", fontWeight: 700, fontSize: 13 }}>📊 Daily Activity History</span>
-                            <span style={{ color: "#94a3b8", fontSize: 11 }}>{fmtDate(d.actualStartDate)} → {fmtDate(d.actualEndDate)}</span>
-                            {d.dailyEntries.length > 0 && <span style={{ marginLeft: "auto", fontSize: 11, color: "#86efac", fontWeight: 600 }}>{d.dailyEntries.length} day{d.dailyEntries.length !== 1 ? "s" : ""}</span>}
-                          </div>
-                          {d.dailyEntries.length === 0 ? (
-                            <div style={{ padding: "24px", textAlign: "center", color: "#9ca3af", fontSize: 13 }}>No entries yet for this date range.</div>
-                          ) : (
-                            <div style={{ overflowX: "auto" }}>
-                              <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, minWidth: 660 }}>
-                                <thead>
-                                  <tr style={{ background: "#1e293b" }}>
-                                    <th style={{ padding: "8px 10px", textAlign: "left", color: "#e2e8f0", fontSize: 10, fontWeight: 700, width: 95 }}>Date</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#fde68a", fontSize: 10, fontWeight: 700 }}>Setup<br />Count</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#93c5fd", fontSize: 10, fontWeight: 700 }}>Enquiry<br />Plan</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#6ee7b7", fontSize: 10, fontWeight: 700 }}>Enquiry<br />Actual</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#93c5fd", fontSize: 10, fontWeight: 700 }}>Test Drive<br />Plan</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#6ee7b7", fontSize: 10, fontWeight: 700 }}>Test Drive<br />Actual</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#c4b5fd", fontSize: 10, fontWeight: 700 }}>Booking</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#fbbf24", fontSize: 10, fontWeight: 700 }}>Retail</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#a5b4fc", fontSize: 10, fontWeight: 700 }}>LMS Leads<br />Punched</th>
-                                    <th style={{ padding: "8px 8px", textAlign: "center", color: "#e2e8f0", fontSize: 10, fontWeight: 700 }}>Media</th>
-                                  </tr>
-                                </thead>
-                                <tbody>
-                                  {d.dailyEntries.map((entry, ei) => {
-                                    const pctC = (actual: number, planned: number) => { if (!actual) return ""; const r = planned > 0 ? actual / planned : 1; return r >= 0.9 ? "#d1fae5" : r >= 0.6 ? "#fef3c7" : "#fee2e2"; };
-                                    const entryDate = entry.date;
-                                    const photosOnDay = d.proofMedia.filter((m) => m.capturedAt.startsWith(entryDate));
-                                    const invoicesOnDay = d.invoiceMedia.filter((m) => m.capturedAt.startsWith(entryDate));
-                                    const hasAnyData = entry.enquiryActual > 0 || entry.testDriveActual > 0 || entry.bookingActual > 0 || entry.retailActual > 0 || entry.leadsPunched > 0 || photosOnDay.length > 0 || invoicesOnDay.length > 0;
-                                    return (
-                                      <tr key={entry.date} style={{ background: ei % 2 === 0 ? "#fff" : "#f8fafc", borderBottom: "1px solid #f1f5f9", opacity: hasAnyData ? 1 : 0.5 }}>
-                                        <td style={{ padding: "5px 10px", fontWeight: 600, color: "#374151", whiteSpace: "nowrap", fontSize: 11 }}>{entry.date}</td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} max={20} style={{ width: 40, textAlign: "center", border: "1px solid #fde68a", borderRadius: 4, padding: "2px", fontSize: 11, outline: "none", background: "#fefce8", fontWeight: 700 }}
-                                            value={(entry as any).setupCount || ""} placeholder="0" title="Setup Count — Enquiry Plan & TD Plan = 35 × this value"
-                                            onChange={(ev) => { const sc = parseInt(ev.target.value) || 0; setDailyField(a.id, entry.date, "setupCount" as any, sc); setDailyField(a.id, entry.date, "enquiryPlanned", sc * DEFAULT_PLAN_PER_SETUP); setDailyField(a.id, entry.date, "testDrivePlanned", sc * DEFAULT_PLAN_PER_SETUP); }} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #e2e8f0", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: "#f8fafc", color: (entry as any).setupCount > 0 ? "#1e40af" : "inherit", fontWeight: (entry as any).setupCount > 0 ? 700 : 400 }}
-                                            value={entry.enquiryPlanned || ""} placeholder="0" readOnly={(entry as any).setupCount > 0} title={(entry as any).setupCount > 0 ? "Auto-calculated (35 × Setup Count)" : "Enter manually"}
-                                            onChange={(e) => !(entry as any).setupCount && setDailyField(a.id, entry.date, "enquiryPlanned", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #bbf7d0", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: pctC(entry.enquiryActual, entry.enquiryPlanned) || "#fff", fontWeight: entry.enquiryActual > 0 ? 700 : 400 }}
-                                            value={entry.enquiryActual || ""} placeholder="0" onChange={(e) => setDailyField(a.id, entry.date, "enquiryActual", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #e2e8f0", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: "#f8fafc" }}
-                                            value={entry.testDrivePlanned || ""} placeholder="0" readOnly onChange={(e) => setDailyField(a.id, entry.date, "testDrivePlanned", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #bbf7d0", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: pctC(entry.testDriveActual, entry.testDrivePlanned) || "#fff", fontWeight: entry.testDriveActual > 0 ? 700 : 400 }}
-                                            value={entry.testDriveActual || ""} placeholder="0" onChange={(e) => setDailyField(a.id, entry.date, "testDriveActual", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #e9d5ff", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: entry.bookingActual > 0 ? "#fdf4ff" : "#fff", fontWeight: entry.bookingActual > 0 ? 700 : 400, color: entry.bookingActual > 0 ? "#7c3aed" : "inherit" }}
-                                            value={entry.bookingActual || ""} placeholder="0" onChange={(e) => setDailyField(a.id, entry.date, "bookingActual", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #fde68a", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: entry.retailActual > 0 ? "#fef9c3" : "#fff", fontWeight: entry.retailActual > 0 ? 700 : 400, color: entry.retailActual > 0 ? "#92400e" : "inherit" }}
-                                            value={entry.retailActual || ""} placeholder="0" onChange={(e) => setDailyField(a.id, entry.date, "retailActual", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 5px", textAlign: "center" }}>
-                                          <input type="number" min={0} style={{ width: 48, textAlign: "center", border: "1px solid #c7d2fe", borderRadius: 4, padding: "3px", fontSize: 11, outline: "none", background: entry.leadsPunched > 0 ? "#eef2ff" : "#fff", fontWeight: entry.leadsPunched > 0 ? 700 : 400, color: entry.leadsPunched > 0 ? "#4338ca" : "inherit" }}
-                                            value={entry.leadsPunched || ""} placeholder="0" onChange={(e) => setDailyField(a.id, entry.date, "leadsPunched", parseInt(e.target.value) || 0)} />
-                                        </td>
-                                        <td style={{ padding: "4px 8px", textAlign: "center" }}>
-                                          <div style={{ display: "flex", gap: 3, flexWrap: "wrap", justifyContent: "center", alignItems: "center" }}>
-                                            {photosOnDay.slice(0, 2).map((m) => {
-                                              const url = m.fileUrl.startsWith("http") ? m.fileUrl : `${API_BASE}${m.fileUrl}`;
-                                              return (
-                                                <div key={m.id} style={{ width: 26, height: 26, borderRadius: 3, overflow: "hidden", cursor: "pointer", border: "1px solid #bbf7d0", flexShrink: 0 }} onClick={() => setMediaViewer({ url, name: m.fileName, type: m.fileType })}>
-                                                  {isImage(m.fileType) ? <img src={url} alt={m.fileName} style={{ width: "100%", height: "100%", objectFit: "cover" }} /> : <span style={{ fontSize: 14, lineHeight: "26px", display: "block", textAlign: "center" }}>{mediaIcon(m.fileType)}</span>}
-                                                </div>
-                                              );
-                                            })}
-                                            {photosOnDay.length > 2 && <span style={{ fontSize: 9, color: "#16a34a", fontWeight: 700 }}>+{photosOnDay.length - 2}</span>}
-                                            {invoicesOnDay.length > 0 && <span style={{ fontSize: 10, background: "#f1f5f9", border: "1px solid #e2e8f0", borderRadius: 3, padding: "1px 4px", color: "#374151", whiteSpace: "nowrap" }}>🧾{invoicesOnDay.length}</span>}
-                                            {photosOnDay.length === 0 && invoicesOnDay.length === 0 && <span style={{ color: "#e2e8f0", fontSize: 10 }}>—</span>}
-                                            <label title={`Upload photo for ${entryDate}`} style={{ cursor: "pointer", fontSize: 11, color: "#60a5fa", marginLeft: 2 }}>
-                                              📷
-                                              <input type="file" accept="image/*,video/*" multiple style={{ display: "none" }} onChange={(ev) => { if (!ev.target.files?.length) return; handleDateWiseUpload(a.id, entryDate, ev.target.files); ev.target.value = ""; }} />
-                                            </label>
-                                          </div>
-                                        </td>
-                                      </tr>
-                                    );
-                                  })}
-                                </tbody>
-                                <tfoot>
-                                  <tr style={{ background: "#0a2540", borderTop: "2px solid #1e3a5f" }}>
-                                    <td style={{ padding: "7px 10px", fontWeight: 800, color: "#fbbf24", fontSize: 11 }}>TOTAL</td>
-                                    <td style={{ padding: "7px 6px", textAlign: "center", fontWeight: 700, fontSize: 12, color: "#fde68a" }}>{d.dailyEntries.reduce((s, e) => s + (Number((e as any).setupCount) || 0), 0)}</td>
-                                    {(["enquiryPlanned", "enquiryActual", "testDrivePlanned", "testDriveActual", "bookingActual", "retailActual", "leadsPunched"] as (keyof DailyEntry)[]).map((key, ki) => (
-                                      <td key={key} style={{ padding: "7px 6px", textAlign: "center", fontWeight: 700, fontSize: 12, color: [0, 2].includes(ki) ? "#93c5fd" : [1, 3].includes(ki) ? "#6ee7b7" : ki === 4 ? "#c4b5fd" : ki === 5 ? "#fbbf24" : "#a5b4fc" }}>{d.dailyEntries.reduce((s, e) => s + (Number((e as any)[key]) || 0), 0)}</td>
-                                    ))}
-                                    <td style={{ padding: "7px 8px", textAlign: "center" }}><span style={{ fontSize: 10, color: "#94a3b8" }}>{d.proofMedia.length > 0 && `📸${d.proofMedia.length} `}{d.invoiceMedia.length > 0 && `🧾${d.invoiceMedia.length}`}</span></td>
-                                  </tr>
-                                </tfoot>
-                              </table>
-                            </div>
-                          )}
-                          <div style={{ padding: "7px 14px", fontSize: 11, color: "#6b7280", background: "#f8fafc", borderTop: "1px solid #e2e8f0" }}>ℹ Green ≥90% · Yellow ≥60% · Red &lt;60% · Dim rows = no data yet</div>
-                        </div>
+                        <DailyHistoryPanel
+                          entries={d.dailyEntries}
+                          actualStartDate={d.actualStartDate}
+                          actualEndDate={d.actualEndDate}
+                          proofMedia={d.proofMedia}
+                          invoiceMedia={d.invoiceMedia}
+                          resolveUrl={resolveUrl}
+                          onChange={(date, key, v) => setDailyField(a.id, date, key, v)}
+                          onDateUpload={(date, files) => handleDateWiseUpload(a.id, date, files)}
+                          onViewMedia={setMediaViewer}
+                          activityName={a.activityType}
+                        />
                       )}
 
                       {/* ══ CREDIT NOTE (CN) — always last, after all Post-Activity panels ══ */}

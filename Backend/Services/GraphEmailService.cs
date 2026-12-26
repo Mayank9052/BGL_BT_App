@@ -89,7 +89,10 @@ public class GraphEmailService : IEmailService
             .ToArray();
 
         return SendAsync(graphToken, to, cc.Length > 0 ? string.Join(",", cc) : null,
-            BuildSubject($"Re: Proposal {decision.Status}", p), BuildDecisionBody(p, decision));
+            string.Equals(decision.Status, "Approved", StringComparison.OrdinalIgnoreCase)
+                ? BuildSubjectWithActivities($"Re: Proposal {decision.Status}", p)   // [BTL-2026-12-08]
+                : BuildSubject($"Re: Proposal {decision.Status}", p),
+            BuildDecisionBody(p, decision));
     }
 
     // Step 3b: Send back for revision → Checker + CC RSM
@@ -125,8 +128,8 @@ public class GraphEmailService : IEmailService
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
 
-        return SendAsync(graphToken, to, cc.Length > 0 ? string.Join(",", cc) : null,
-            BuildSubject("Activity Proposal Approved — Your Action Required", p),
+          return SendAsync(graphToken, to, cc.Length > 0 ? string.Join(",", cc) : null,
+            BuildDealerSubject(p),
             BuildDealerNotificationBody(p, rsmEmail, tsmEmail, commandoEmail));
     }
 
@@ -171,6 +174,228 @@ public class GraphEmailService : IEmailService
         return SendAsync(graphToken, toJoined, _settings.ApproverEmail,
             BuildSubject("Dealer Portal Access — Team Notification", p),
             BuildTeamNotificationBody(p));
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [BTL-2026-12-02] POST-ACTIVITY SUBMITTED
+    // To: Checker (Smtp:ApproverEmail) + Smtp:ApproverEmail2. Cc + Reply-To: the login user
+    // who completed the post-activity (dealer / RSM / TSM / Commando / staff).
+    // • Staff signed in with Microsoft (Graph token present) → sent FROM their own mailbox.
+    // • Dealer / local login (no Microsoft mailbox) → sent with the app-only token from the
+    //   portal mailbox (Smtp:DigestSenderMailbox, else ApproverEmail); Reply-To = the dealer,
+    //   so "Reply" goes straight to the person who submitted.
+    // ═══════════════════════════════════════════════════════════════════════════
+    public async Task<(bool Sent, string? Error)> SendPostActivitySubmittedMailAsync(
+        Proposal p, string actorEmail, string actorName, string graphToken)
+    {
+        static bool IsEmail(string? a) => !string.IsNullOrWhiteSpace(a) &&
+            System.Text.RegularExpressions.Regex.IsMatch(a.Trim(), @"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$");
+
+        var to = new[] { _settings.ApproverEmail, _settings.ApproverEmail2 }
+            .Where(IsEmail).Select(e => e.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (to.Length == 0) return (false, "Smtp:ApproverEmail / ApproverEmail2 not configured.");
+
+        var actor   = IsEmail(actorEmail) ? actorEmail.Trim() : null;
+        var cc      = actor is not null && !to.Contains(actor, StringComparer.OrdinalIgnoreCase) ? new[] { actor } : Array.Empty<string>();
+        var subject = BuildSubjectWithActivities("Post-Activity Submitted", p);
+        var body    = BuildPostActivitySubmittedBody(p, actor ?? actorEmail, actorName);
+
+        // Microsoft-signed-in staff → from their own mailbox
+        if (!string.IsNullOrWhiteSpace(graphToken))
+        {
+            var r = await SendAsync(graphToken, string.Join(",", to), cc.Length > 0 ? cc[0] : null, subject, body);
+            if (r.Sent) return r;
+            _logger.LogWarning("Post-activity mail via user token failed ({Err}) — retrying with app-only token", r.Error);
+        }
+
+        try
+        {
+            var sender = _config["Smtp:DigestSenderMailbox"];
+            if (!IsEmail(sender)) sender = _settings.ApproverEmail;
+            var appToken = await _appToken.GetAppOnlyTokenAsync();
+
+            var payload = new
+            {
+                message = new
+                {
+                    subject,
+                    body         = new { contentType = "HTML", content = body },
+                    toRecipients = to.Select(a => new { emailAddress = new { address = a } }).ToArray(),
+                    ccRecipients = cc.Select(a => new { emailAddress = new { address = a } }).ToArray(),
+                    replyTo      = actor is null
+                        ? Array.Empty<object>()
+                        : new object[] { new { emailAddress = new { address = actor, name = actorName } } },
+                },
+                saveToSentItems = true,
+            };
+
+            using var req = new HttpRequestMessage(
+                HttpMethod.Post, $"https://graph.microsoft.com/v1.0/users/{sender!.Trim()}/sendMail")
+            { Content = JsonContent.Create(payload) };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", appToken);
+
+            var resp = await _http.SendAsync(req);
+            if (resp.IsSuccessStatusCode)
+            {
+                _logger.LogInformation("Post-activity mail sent for {Token} to {To} (cc {Cc})",
+                    p.TokenNumber, string.Join(",", to), actor ?? "none");
+                return (true, null);
+            }
+            var err = await resp.Content.ReadAsStringAsync();
+            _logger.LogError("Post-activity app-only sendMail failed for {Token}: {Status} {Err}", p.TokenNumber, resp.StatusCode, err);
+            return (false, $"Graph {resp.StatusCode}: {err}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Post-activity mail failed for {Token}", p.TokenNumber);
+            return (false, ex.Message);
+        }
+    }
+
+    // ═══════════════════════════════════════════════════════════════════════════
+    // [BTL-2026-12-12] POST-ACTIVITY SAVED WITH MISSING DETAILS
+    // To: dealer · Cc: RSM, TSM, Commando, Checker (Smtp:ApproverEmail). Sent with the app-only token
+    // from the portal mailbox, so it works for dealer logins too. Caller limits it to once a day.
+    // ═══════════════════════════════════════════════════════════════════════════
+    public async Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
+        Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName, bool reminder = false)
+    {
+        static string H(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
+        var toList = to.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim())
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var ccList = cc.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim())
+            .Where(e => !toList.Contains(e, StringComparer.OrdinalIgnoreCase))
+            .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        if (toList.Count == 0 && ccList.Count == 0) return (false, "No recipients (dealer / team emails missing in Dealer Mapping).");
+        if (toList.Count == 0) { toList = ccList; ccList = new(); }   // no dealer email → team still gets it
+
+        var rows = new System.Text.StringBuilder();
+        foreach (var (act, miss) in items)
+            rows.Append($"""
+                <tr>
+                  <td style="padding:7px 9px;border-bottom:1px solid #e2e8f0;font-weight:700;color:#0a2540;vertical-align:top;">{H(act)}</td>
+                  <td style="padding:7px 9px;border-bottom:1px solid #e2e8f0;color:#991b1b;">{string.Join("<br/>", miss.Select(m => "✕ " + H(m)))}</td>
+                </tr>
+                """);
+        var link = $"{_settings.PortalBaseUrl.TrimEnd('/')}/";
+        var subject = BuildSubjectWithActivities(reminder ? "Reminder: Post-Activity pending" : "Post-Activity: details missing", p);
+        // [BTL-2026-12-21] daily reminder (activity over, post-activity still incomplete) uses its own intro
+        var intro = reminder
+            ? $"The activity for <strong>{H(p.Month)} {H(p.Year)}</strong> is over, but its post-activity on the BTL portal is still incomplete. Please complete the details below so the activity can be approved and the credit note processed. You will get this reminder every day until it is complete."
+            : $"The post-activity for <strong>{H(p.Month)} {H(p.Year)}</strong> was saved on the BTL portal by <strong>{H(actorName)}</strong>, but the details below are still missing. Please complete them on the portal so the activity can be approved and the credit note processed.";
+        var body = Shell("#b45309", reminder ? "Reminder — Post-Activity pending" : "Post-Activity — details missing", H(p.TokenNumber),
+            $"""
+            <p style="margin:0 0 12px;font-size:13px;">Dear {H(p.DealerName)},<br/>
+              {intro}</p>
+            {BuildProposalInfoTable(p)}
+            <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:10px;font-size:12px;">
+              <tr><th style="padding:7px 9px;background:#0a2540;color:#fff;text-align:left;font-size:11px;">Activity</th>
+                  <th style="padding:7px 9px;background:#0a2540;color:#fff;text-align:left;font-size:11px;">Missing</th></tr>
+              {rows}
+            </table>
+            {LinkBtn(link, "Complete on BTL Portal", "#b45309")}
+            <p style="margin:8px 0 0;font-size:12px;color:#6b7280;">— BGauss BTL · BGauss Auto Pvt. Ltd.</p>
+            """);
+
+        try
+        {
+            var sender = _config["Smtp:DigestSenderMailbox"];
+            if (string.IsNullOrWhiteSpace(sender)) sender = _settings.ApproverEmail;
+            var appToken = await _appToken.GetAppOnlyTokenAsync();
+            var payload = new
+            {
+                message = new
+                {
+                    subject,
+                    body         = new { contentType = "HTML", content = body },
+                    toRecipients = toList.Select(a => new { emailAddress = new { address = a } }).ToArray(),
+                    ccRecipients = ccList.Select(a => new { emailAddress = new { address = a } }).ToArray(),
+                },
+                saveToSentItems = true,
+            };
+            using var req = new HttpRequestMessage(HttpMethod.Post,
+                $"https://graph.microsoft.com/v1.0/users/{sender.Trim()}/sendMail") { Content = JsonContent.Create(payload) };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", appToken);
+            var resp = await _http.SendAsync(req);
+            if (resp.IsSuccessStatusCode)
+            {
+                _logger.LogInformation("Missing-info mail sent for {Token} to {To} cc {Cc}", p.TokenNumber,
+                    string.Join(",", toList), string.Join(",", ccList));
+                return (true, null);
+            }
+            var err = await resp.Content.ReadAsStringAsync();
+            _logger.LogError("Missing-info sendMail failed for {Token}: {Status} {Err}", p.TokenNumber, resp.StatusCode, err);
+            return (false, $"Graph {resp.StatusCode}: {err}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Missing-info mail failed for {Token}", p.TokenNumber);
+            return (false, ex.Message);
+        }
+    }
+
+    private string BuildPostActivitySubmittedBody(Proposal p, string actorEmail, string actorName)
+    {
+        static string H(string? s) => System.Net.WebUtility.HtmlEncode(s ?? "");
+        static string D(DateOnly? d) => d.HasValue ? d.Value.ToString("dd.MM.yyyy") : "—";
+
+        var ist = TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow,
+            TimeZoneInfo.FindSystemTimeZoneById(OperatingSystem.IsWindows() ? "India Standard Time" : "Asia/Kolkata"));
+
+        const string th = "padding:6px 8px;background:#0a2540;color:#fff;font-size:11px;text-align:left;white-space:nowrap;";
+        const string td = "padding:6px 8px;border-bottom:1px solid #e2e8f0;font-size:12px;";
+        var rows = new System.Text.StringBuilder();
+        foreach (var a in p.Activities)
+        {
+            var dayEntries = 0;
+            if (!string.IsNullOrWhiteSpace(a.DailyData))
+            {
+                try
+                {
+                    using var doc = System.Text.Json.JsonDocument.Parse(a.DailyData);
+                    if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Array)
+                        dayEntries = doc.RootElement.GetArrayLength();
+                }
+                catch { /* bad JSON — show 0 */ }
+            }
+            var photos = a.MediaFiles?.Count ?? 0;
+            rows.Append($"""
+                <tr>
+                  <td style="{td}font-weight:600;color:#0a2540;">{H(a.ActivityType)}</td>
+                  <td style="{td}">{D(a.StartDate)} – {D(a.EndDate)}</td>
+                  <td style="{td}color:#166534;font-weight:600;">{D(a.ActualStartDate)} – {D(a.ActualEndDate)}</td>
+                  <td style="{td}text-align:center;">{dayEntries}</td>
+                  <td style="{td}text-align:center;">{photos}</td>
+                </tr>
+                """);
+        }
+
+        var link = $"{_settings.PortalBaseUrl.TrimEnd('/')}/approver?highlight={p.Id}";
+        return Shell("#166534", "Post-Activity Submitted", H(p.TokenNumber),
+            $"""
+            <p style="margin:0 0 12px;font-size:13px;">Dear Team,<br/>
+              Post-activity data for <strong>{H(p.DealerName)}</strong> ({H(p.State)}) — {H(p.Month)} {H(p.Year)}
+              has been submitted on the BTL portal.</p>
+            <table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:0 0 12px;font-size:12px;
+                   background:#f0fdf4;border:1px solid #bbf7d0;border-radius:6px;width:100%;">
+              <tr><td style="padding:6px 10px;color:#6b7280;width:120px;">Submitted by</td>
+                  <td style="padding:6px 10px;font-weight:700;color:#0a2540;">{H(actorName)}</td></tr>
+              <tr><td style="padding:6px 10px;color:#6b7280;">Login email</td>
+                  <td style="padding:6px 10px;"><a href="mailto:{H(actorEmail)}" style="color:#1e5e9e;">{H(actorEmail)}</a></td></tr>
+              <tr><td style="padding:6px 10px;color:#6b7280;">Submitted at</td>
+                  <td style="padding:6px 10px;">{ist:dd.MM.yyyy HH:mm} IST</td></tr>
+            </table>
+            {BuildProposalInfoTable(p)}
+            <table cellpadding="0" cellspacing="0" style="width:100%;border-collapse:collapse;margin-bottom:8px;">
+              <tr><th style="{th}">Activity</th><th style="{th}">Planned</th><th style="{th}">Actual</th>
+                  <th style="{th}text-align:center;">Days entered</th><th style="{th}text-align:center;">Photos</th></tr>
+              {rows}
+            </table>
+            {LinkBtn(link, "Review Post-Activity", "#166534")}
+            <p style="margin:8px 0 0;font-size:12px;color:#6b7280;">— BGauss BTL · BGauss Auto Pvt. Ltd.</p>
+            """);
     }
 
     private string BuildActivitySheetSubmittedBody(Proposal p)
@@ -297,7 +522,9 @@ public class GraphEmailService : IEmailService
             // The mailbox that will appear as the sender — must be a real mailbox
             // in your tenant, and the app registration must have Mail.Send
             // (Application) permission with admin consent to send as it.
-            var senderMailbox = _settings.ApproverEmail;
+            // [BTL-2026-12-22] same sender as every other automatic mail (portal mailbox), else ApproverEmail
+            var senderMailbox = _config["Smtp:DigestSenderMailbox"];
+            if (string.IsNullOrWhiteSpace(senderMailbox) || !senderMailbox.Contains('@')) senderMailbox = _settings.ApproverEmail;
 
             var body = $"""
                 <div style="font-family:'Segoe UI',Arial,sans-serif;max-width:520px;margin:0 auto;
@@ -445,6 +672,42 @@ public class GraphEmailService : IEmailService
 
     private static string BuildSubject(string tag, Proposal p) =>
         $"{p.TokenNumber} — {tag} — {p.DealerName.ToUpper()} — {p.Month} — {p.State}";
+
+    // [BTL-2026-12-08] Approved mail: ALL activity names right after the token, e.g.
+    // "BG-202610-4174 — Digital + Canopy — Re: Proposal Approved — RK'S GREEN AUTO — November — Maharashtra"
+    private static string BuildSubjectWithActivities(string tag, Proposal p)
+    {
+        var acts = p.Activities
+            .Select(a => (a.ActivityType ?? "").Trim())
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        return acts.Count == 0
+            ? BuildSubject(tag, p)
+            : $"{p.TokenNumber} — {string.Join(" + ", acts)} — {tag} — {p.DealerName.ToUpper()} — {p.Month} — {p.State}";
+    }
+
+    // [BTL-2026-11-02] Dealer mail subject: approved activity name(s) — Dealer — State — Month
+    // e.g. "1C Hoarding — Seth Brothers-Ashoknagar — Madhya Pradesh — October"
+    private static string BuildDealerSubject(Proposal p)
+    {
+        var acts = p.Activities
+            .Select(a => (a.ActivityType ?? "").Trim())
+            .Where(n => n.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var activityPart = acts.Count switch
+        {
+            0 => "BTL Activity",
+            <= 3 => string.Join(" + ", acts),
+            _ => $"{string.Join(" + ", acts.Take(3))} +{acts.Count - 3} more",
+        };
+
+        var parts = new[] { activityPart, p.DealerName?.Trim(), p.State?.Trim(), p.Month?.Trim() }
+            .Where(s => !string.IsNullOrWhiteSpace(s));
+        return string.Join(" — ", parts);
+    }
 
     private static string Shell(string headerBg, string tagLine, string token, string bodyHtml) =>
         $"""

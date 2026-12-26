@@ -547,3 +547,60 @@ export async function removeActivityMedia(
     throw new Error(text || `Failed to remove media (${res.status})`);
   }
 }
+
+// ── [BTL-2026-10-26] Admin: permanently delete a proposal (DELETE /api/proposals/{id}) ──
+export async function deleteProposal(
+  id: string,
+  instance: IPublicClientApplication,
+): Promise<void> {
+  const token = await getAccessToken(instance);
+  const res = await fetch(`${API_BASE_URL}/api/proposals/${id}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let msg = text;
+    try { msg = JSON.parse(text)?.message ?? text; } catch {}
+    throw new Error(msg || `Delete failed (${res.status})`);
+  }
+}
+
+// ── [BTL-2026-10-26] Checker: ONE summary mail to the Final Approver (POST /api/proposals/forward-summary) ──
+export async function sendForwardSummary(
+  instance: IPublicClientApplication,
+  since?: string,
+): Promise<{ sent: boolean; proposals: number }> {
+  const token = await getAccessToken(instance);
+  const qs = since ? `?since=${encodeURIComponent(since)}` : "";
+  const res = await fetch(`${API_BASE_URL}/api/proposals/forward-summary${qs}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    let msg = text;
+    try { msg = JSON.parse(text)?.message ?? text; } catch {}
+    throw new Error(msg || `Summary failed (${res.status})`);
+  }
+  return res.json();
+}
+// [BTL-2026-12-15] post-activity forfeit / undo
+async function forfeitCall(method: "POST" | "DELETE", id: string, activityId: string, instance: IPublicClientApplication, body?: unknown): Promise<ProposalResponse> {
+  const token = await getAccessToken(instance);
+  const res = await fetch(`${API_BASE_URL}/api/proposals/${id}/activities/${activityId}/forfeit`, {
+    method,
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const t = await res.text().catch(() => "");
+    let msg = t; try { msg = JSON.parse(t)?.message || t; } catch { /* plain text */ }
+    throw new Error(msg || `Request failed (${res.status})`);
+  }
+  return res.json();
+}
+export const forfeitActivity = (id: string, activityId: string, reason: string, instance: IPublicClientApplication) =>
+  forfeitCall("POST", id, activityId, instance, { reason });
+export const undoForfeitActivity = (id: string, activityId: string, instance: IPublicClientApplication) =>
+  forfeitCall("DELETE", id, activityId, instance);

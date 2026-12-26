@@ -1,7 +1,10 @@
 // src/pages/AdminUsersPage.tsx
+// [BTL-2026-11-02] Users / Dealer Accounts / Staff / Activity Types — every header sortable
+//                  (click ▲ → ▼ → off) + pagination (10/25/50/100). Search still filters first.
+// [BTL-2026-11-16] Users tab: "Azure AD directory" panel — add people who have never logged in.
 import { useEffect, useState, useRef, useMemo } from "react";
 import { useMsal } from "@azure/msal-react";
-import { fetchAllUsers, updateUser } from "../services/userService";
+import { fetchAllUsers, updateUser, syncDirectory, type DirectorySyncResult } from "../services/userService";   // DIRSYNC
 import {
   fetchAllActivityTypes, createActivityType, toggleActivityType,
   type ActivityType,
@@ -14,14 +17,15 @@ import {
 } from "../services/dealerAuthService";
 import {
   fetchStaffUsers, bulkPreviewStaff, bulkImportStaff, toggleStaffActive,
-  resetStaffPassword, type StaffAccount,
+  resetStaffPassword, deleteStaffUser, type StaffAccount,
   type StaffBulkPreviewResult, type StaffBulkImportResult,
 } from "../services/employeeAuthService";
 import { fetchDealers, type DealerOption } from "../services/dealerService";
 import type { UserProfile } from "../types/user";
+import { useSortPage, SortTh, Pager } from "../components/TableTools";   // [BTL-2026-11-02]
 import "./AdminUsersPage.css";
 
-const ROLES = ["Admin", "Manager", "User"];
+const ROLES = ["Admin", "Manager", "User", "Accounts"];
 
 function SkeletonRow({ cols }: { cols: number }) {
   return (
@@ -163,6 +167,12 @@ export default function AdminUsersPage() {
   const [saving,    setSaving]    = useState(false);
   const [error,     setError]     = useState<string | null>(null);
 
+  // DIRSYNC — Azure AD directory sync (Users tab)
+  const [dirLoading, setDirLoading] = useState<"preview" | "apply" | null>(null);
+  const [dirPreview, setDirPreview] = useState<DirectorySyncResult | null>(null);
+  const [dirDone,    setDirDone]    = useState<DirectorySyncResult | null>(null);
+  const [dirError,   setDirError]   = useState<string | null>(null);
+
   // ── Search filters (one per tab) ─────────────────────────────────────────
   const [userSearch,     setUserSearch]     = useState("");
   const [dealerSearch,   setDealerSearch]   = useState("");
@@ -212,8 +222,7 @@ export default function AdminUsersPage() {
     );
   }, [activityTypes, activitySearch]);
 
-  // Group by activityName — uses the SEARCH-FILTERED list so the table only
-  // shows matching rows, while keeping the name-grouping/indent behaviour.
+  // Group by activityName — used for the counts under the table and the group number (#).
   const groupedActivities = filteredActivityTypes.reduce((acc, a) => {
     if (!acc[a.activityName]) acc[a.activityName] = [];
     acc[a.activityName].push(a);
@@ -273,15 +282,97 @@ export default function AdminUsersPage() {
   const [staffBulkLoading, setStaffBulkLoading] = useState<"preview"|"import"|null>(null);
   const [staffBulkError,   setStaffBulkError]   = useState<string|null>(null);
 
+  // ── [BTL-2026-11-30] Duplicate staff logins: same e-mail, or same name + role ──
+  // Keeper of each group = active → has Employee Code → has phone → logged in last → lowest id.
+  // Every other account in the group is a duplicate that can be deleted.
+  const [dupOnly, setDupOnly] = useState(false);
+  const [dupBusy, setDupBusy] = useState<string | null>(null);
+  const staffDup = useMemo(() => {
+    const norm = (v?: string | null) => (v ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const groups = new Map<string, StaffAccount[]>();
+    const add = (k: string, s: StaffAccount) => { if (!groups.has(k)) groups.set(k, []); groups.get(k)!.push(s); };
+    for (const s of staff) {
+      const e = (s.email ?? "").trim().toLowerCase();
+      if (e && !e.endsWith("@staff.bgauss.local")) add("e:" + e, s);
+      const n = norm(s.displayName);
+      if (n) add(`n:${s.role}:${n}`, s);
+    }
+    const rank = (s: StaffAccount) =>
+      (s.isActive ? 0 : 1000) + (s.employeeCode ? 0 : 100) + (s.phoneNumber ? 0 : 10) + (s.lastLoginAt ? 0 : 1);
+    const dupOf = new Map<number, StaffAccount>();      // duplicate id → account kept
+    for (const list of groups.values()) {
+      if (list.length < 2) continue;
+      const keep = [...list].sort((a, b) => rank(a) - rank(b) ||
+        String(b.lastLoginAt ?? "").localeCompare(String(a.lastLoginAt ?? "")) || a.id - b.id)[0];
+      for (const s of list) if (s.id !== keep.id && !dupOf.has(s.id)) dupOf.set(s.id, keep);
+    }
+    // an account kept in one group is never also deleted as a duplicate of another
+    const keepIds = new Set([...dupOf.values()].map((k) => k.id));
+    for (const id of keepIds) dupOf.delete(id);
+    return dupOf;
+  }, [staff]);
+
   const filteredStaff = useMemo(() => {
     const q = staffSearch.trim().toLowerCase();
-    if (!q) return staff;
-    return staff.filter((s) =>
+    const base = dupOnly
+      ? staff.filter((s) => staffDup.has(s.id) || [...staffDup.values()].some((k) => k.id === s.id))
+      : staff;
+    if (!q) return base;
+    return base.filter((s) =>
       [s.displayName, s.email, s.employeeCode, s.role, s.phoneNumber]
         .filter(Boolean)
         .some((v) => String(v).toLowerCase().includes(q))
     );
-  }, [staff, staffSearch]);
+  }, [staff, staffSearch, dupOnly, staffDup]);
+
+  // ── [BTL-2026-11-02] sorting + pagination for all four tables ────────────────
+  const userTbl = useSortPage(filteredUsers, useMemo(() => ({
+    name:   (u: UserProfile) => u.displayName ?? "",
+    email:  (u: UserProfile) => u.email ?? "",
+    dept:   (u: UserProfile) => u.department ?? "",
+    title:  (u: UserProfile) => u.jobTitle ?? "",
+    phone:  (u: UserProfile) => u.phoneNumber ?? "",
+    role:   (u: UserProfile) => u.role ?? "",
+    active: (u: UserProfile) => (u.isActive ? "Active" : "Inactive"),
+  }), []), { storageKey: "adm_users", pageSize: 25, resetOn: [userSearch] });
+
+  const dealerTbl = useSortPage(filteredDealerAccounts, useMemo(() => ({
+    name:      (d: DealerAccount) => d.displayName ?? "",
+    email:     (d: DealerAccount) => d.email ?? "",
+    code:      (d: DealerAccount) => d.dealerCode ?? "",
+    dealer:    (d: DealerAccount) => d.dealerName ?? "",
+    phone:     (d: DealerAccount) => d.phoneNumber ?? "",
+    lastLogin: (d: DealerAccount) => d.lastLoginAt ?? "",
+    active:    (d: DealerAccount) => (d.isActive ? "Active" : "Inactive"),
+  }), []), { storageKey: "adm_dealers", pageSize: 25, resetOn: [dealerSearch] });
+
+  const staffTbl = useSortPage(filteredStaff, useMemo(() => ({
+    name:      (s: StaffAccount) => s.displayName ?? "",
+    email:     (s: StaffAccount) => s.email ?? "",
+    code:      (s: StaffAccount) => s.employeeCode ?? "",
+    role:      (s: StaffAccount) => s.role ?? "",
+    phone:     (s: StaffAccount) => s.phoneNumber ?? "",
+    lastLogin: (s: StaffAccount) => s.lastLoginAt ?? "",
+    active:    (s: StaffAccount) => (s.isActive ? "Active" : "Inactive"),
+  }), []), { storageKey: "adm_staff", pageSize: 25, resetOn: [staffSearch, dupOnly] });
+
+  // Activity types: default order = grouped by Activity Name (same as before)
+  const activitiesByName = useMemo(
+    () => [...filteredActivityTypes].sort((a, b) => a.activityName.localeCompare(b.activityName)),
+    [filteredActivityTypes]);
+  const actTbl = useSortPage(activitiesByName, useMemo(() => ({
+    name:   (a: ActivityType) => a.activityName ?? "",
+    type:   (a: ActivityType) => a.activityType ?? "",
+    sub:    (a: ActivityType) => a.subcategory ?? "",
+    maxQty: (a: ActivityType) => a.maxQty ?? 5,
+    status: (a: ActivityType) => (a.isActive ? "Active" : "Inactive"),
+  }), []), { storageKey: "adm_activities", pageSize: 50, resetOn: [activitySearch] });
+  const groupNo = useMemo(() => {
+    const names = Object.keys(groupedActivities).sort((a, b) => a.localeCompare(b));
+    return new Map(names.map((n, i) => [n, i + 1]));
+  }, [groupedActivities]);
+  const spOf = (t: { sortKey: string | null; sortDir: "asc" | "desc"; onSort: (k: string) => void }) =>
+    ({ sortKey: t.sortKey, sortDir: t.sortDir, onSort: t.onSort });
 
   const [tab, setTab] = useState<"users"|"activities"|"dealers"|"staff">("users");
 
@@ -299,6 +390,27 @@ export default function AdminUsersPage() {
     try { setUsers(await fetchAllUsers(instance)); }
     catch (e) { setError(e instanceof Error ? e.message : "Failed to load users."); }
     finally { setLoading(false); }
+  };
+
+  // DIRSYNC — step 1: dry run (nothing is written), step 2: add the missing users
+  const previewDirectory = async () => {
+    setDirLoading("preview"); setDirError(null); setDirDone(null);
+    try { setDirPreview(await syncDirectory(true, instance)); }
+    catch (e) { setDirError(e instanceof Error ? e.message : "Failed to check the directory."); }
+    finally { setDirLoading(null); }
+  };
+  const applyDirectory = async () => {
+    if (!dirPreview) return;
+    if (!window.confirm(
+      `Add ${dirPreview.toCreate} new user(s) from Azure AD with role "User"?\n` +
+      `Existing users and their roles are not changed.`)) return;
+    setDirLoading("apply"); setDirError(null);
+    try {
+      setDirDone(await syncDirectory(false, instance));
+      setDirPreview(null);
+      await loadUsers();
+    } catch (e) { setDirError(e instanceof Error ? e.message : "Failed to sync the directory."); }
+    finally { setDirLoading(null); }
   };
 
   const loadActivities = async () => {
@@ -469,6 +581,40 @@ export default function AdminUsersPage() {
     } catch (e) { setStaffError(e instanceof Error ? e.message : "Failed to update staff status."); }
   };
 
+  // [BTL-2026-11-30] delete one duplicate (deactivates it first if still active)
+  const deleteDuplicate = async (s: StaffAccount, ask = true): Promise<boolean> => {
+    const keep = staffDup.get(s.id);
+    if (!keep) return false;
+    if (ask && !window.confirm(
+      `Delete duplicate login "${s.displayName}" (${s.email}${s.employeeCode ? ", " + s.employeeCode : ""})?\n\n` +
+      `Kept: "${keep.displayName}" (${keep.email}${keep.employeeCode ? ", " + keep.employeeCode : ""}).\n\nThis cannot be undone.`)) return false;
+    try {
+      if (s.isActive) await toggleStaffActive(s.id, instance);
+      await deleteStaffUser(s.id, instance);
+      setStaff((prev) => prev.filter((x) => x.id !== s.id));
+      return true;
+    } catch (e) {
+      setStaffError(`${s.displayName}: ${e instanceof Error ? e.message : "Delete failed."}`);
+      setStaff(await fetchStaffUsers(instance).catch(() => staff));
+      return false;
+    }
+  };
+  const deleteAllDuplicates = async () => {
+    const list = staff.filter((s) => staffDup.has(s.id));
+    if (list.length === 0) return;
+    if (!window.confirm(`Delete ${list.length} duplicate staff login(s)? For each person the best account ` +
+      `(active, with Employee Code) is kept. This cannot be undone.`)) return;
+    setStaffError(null);
+    let ok = 0;
+    for (let i = 0; i < list.length; i++) {
+      setDupBusy(`Deleting ${i + 1}/${list.length}…`);
+      if (await deleteDuplicate(list[i], false)) ok++;
+    }
+    setDupBusy(null);
+    setStaffSuccess(`✓ ${ok} duplicate login${ok === 1 ? "" : "s"} deleted.`);
+    setTimeout(() => setStaffSuccess(null), 5000);
+  };
+
   const loadStaffPreview = async () => {
     setStaffBulkLoading("preview"); setStaffBulkError(null);
     try { setStaffBulkPreview(await bulkPreviewStaff(instance)); setStaffBulkResult(null); }
@@ -577,6 +723,58 @@ export default function AdminUsersPage() {
         <>
           {error && <div className="admin-error">{error}</div>}
 
+          {/* DIRSYNC ── Azure AD directory panel ─────────────────────────── */}
+          <div style={{ background:"#fff", border:"1px solid #e2e8f0", borderRadius:10,
+            padding:"12px 16px", marginBottom:12 }}>
+            <div style={{ display:"flex", gap:10, alignItems:"center", flexWrap:"wrap" }}>
+              <b style={{ fontSize:13, color:"#0a2540" }}>☁ Azure AD directory</b>
+              <span style={{ fontSize:12, color:"#6b7280", flex:"1 1 260px" }}>
+                A person appears in this list only after their first login. Sync adds everyone else
+                in the company directory with role <b>User</b> — existing users are never changed.
+              </span>
+              <button className="admin-edit-btn" onClick={previewDirectory} disabled={!!dirLoading}>
+                {dirLoading === "preview" ? "Checking…" : "🔍 Check for new users"}
+              </button>
+              {dirPreview && dirPreview.toCreate > 0 && (
+                <button className="admin-save-btn" onClick={applyDirectory} disabled={!!dirLoading}>
+                  {dirLoading === "apply" ? "Adding…" : `✓ Add ${dirPreview.toCreate} users`}
+                </button>
+              )}
+            </div>
+
+            {dirError && <div className="admin-error" style={{ marginTop:8 }}>{dirError}</div>}
+
+            {dirPreview && (
+              <div style={{ fontSize:12, color:"#374151", marginTop:8 }}>
+                {dirPreview.totalInDirectory} in directory · <b>{dirPreview.toCreate}</b> new ·{" "}
+                {dirPreview.linked} existing row(s) will be linked · {dirPreview.alreadyPresent} already here
+                {dirPreview.conflicts > 0 && (
+                  <> · <span style={{ color:"#b45309" }}>{dirPreview.conflicts} email conflict(s) skipped</span></>
+                )}
+                {dirPreview.toCreate === 0 && dirPreview.linked === 0 && (
+                  <div style={{ color:"#16a34a", fontWeight:600, marginTop:4 }}>
+                    ✓ Everyone in the directory is already in this list.
+                  </div>
+                )}
+                {dirPreview.newUsers.length > 0 && (
+                  <details style={{ marginTop:6 }}>
+                    <summary style={{ cursor:"pointer" }}>Show new users</summary>
+                    <ul style={{ margin:"6px 0 0", paddingLeft:18, maxHeight:200, overflowY:"auto" }}>
+                      {dirPreview.newUsers.map((u) => <li key={u.email}>{u.displayName} — {u.email}</li>)}
+                    </ul>
+                  </details>
+                )}
+              </div>
+            )}
+
+            {dirDone && (
+              <div className="admin-success" style={{ marginTop:8 }}>
+                ✓ Added {dirDone.toCreate} user(s), linked {dirDone.linked}. Use Edit to set roles (e.g. Accounts).
+              </div>
+            )}
+          </div>
+          {/* DIRSYNC ── end ───────────────────────────────────────────────── */}
+
           <TableSearchBox
             value={userSearch}
             onChange={setUserSearch}
@@ -585,13 +783,19 @@ export default function AdminUsersPage() {
             totalCount={users.length}
           />
 
-          <div className="admin-users-table-wrap">
+          <Pager page={userTbl.page} pageSize={userTbl.pageSize} total={userTbl.total} onPage={userTbl.setPage} onPageSize={userTbl.setPageSize}/>
+          <div className="admin-users-table-wrap" id="adm-users-wrap">
             <table className="admin-users-table">
               <thead>
                 <tr>
-                  <th>Name</th><th>Email</th><th>Department</th>
-                  <th>Job Title</th><th>Phone</th><th>Role</th>
-                  <th>Active</th><th></th>
+                  <SortTh k="name"   label="Name"       {...spOf(userTbl)}/>
+                  <SortTh k="email"  label="Email"      {...spOf(userTbl)}/>
+                  <SortTh k="dept"   label="Department" {...spOf(userTbl)}/>
+                  <SortTh k="title"  label="Job Title"  {...spOf(userTbl)}/>
+                  <SortTh k="phone"  label="Phone"      {...spOf(userTbl)}/>
+                  <SortTh k="role"   label="Role"       {...spOf(userTbl)}/>
+                  <SortTh k="active" label="Active"     {...spOf(userTbl)}/>
+                  <th></th>
                 </tr>
               </thead>
               <tbody>
@@ -600,7 +804,7 @@ export default function AdminUsersPage() {
                   <tr><td colSpan={8} className="admin-empty-cell">
                     {users.length === 0 ? "No users found." : "No users match your search."}
                   </td></tr>
-                ) : filteredUsers.map((u) => {
+                ) : userTbl.pageRows.map((u) => {
                   const isEditing = editingId === u.id;
                   return (
                     <tr key={u.id} className={isEditing ? "admin-row--editing" : ""}>
@@ -652,6 +856,7 @@ export default function AdminUsersPage() {
               </tbody>
             </table>
           </div>
+          {userTbl.total > userTbl.pageSize && <Pager page={userTbl.page} pageSize={userTbl.pageSize} total={userTbl.total} onPage={userTbl.setPage} onPageSize={userTbl.setPageSize} scrollTo="#adm-users-wrap"/>}
         </>
       )}
 
@@ -795,7 +1000,11 @@ export default function AdminUsersPage() {
                             <td style={{ padding:"4px 8px",textAlign:"center" }}>
                               {d.hasRealEmail
                                 ? <span style={{ color:"#16a34a",fontWeight:700 }}>✓</span>
-                                : <span style={{ color:"#f59e0b",fontSize:10 }}>fallback</span>}
+                                : d.emailInUseBy
+                                  ? <span title={`ERP email ${d.erpEmail ?? ""} is already used by: ${d.emailInUseBy}`}
+                                      style={{ color:"#b91c1c",fontSize:10,fontWeight:700,cursor:"help" }}>
+                                      ⚠ in use<br/><span style={{ fontWeight:400,color:"#6b7280" }}>{d.erpEmail} → {d.emailInUseBy}</span></span>
+                                  : <span style={{ color:"#f59e0b",fontSize:10 }}>fallback</span>}
                             </td>
                           </tr>
                         ))}
@@ -805,7 +1014,9 @@ export default function AdminUsersPage() {
                 )}
                 <p style={{ fontSize:11,color:"#6b7280",margin:"8px 0 0" }}>
                   ℹ <strong>Real Email</strong> = dealer has a valid email in ERP.
-                  Fallback = mobile or dealer code <code>@dealer.bgauss.local</code>
+                  Fallback = mobile or dealer code <code>@dealer.bgauss.local</code>.
+                  <strong> ⚠ in use</strong> = the ERP email already belongs to another login (one login per email) —
+                  the dealer gets a dealer-code login; change the email of either login in Dealer Accounts if needed.
                 </p>
               </div>
             )}
@@ -838,6 +1049,18 @@ export default function AdminUsersPage() {
                     (share securely with dealers — they can change it from their dashboard)
                   </span>
                 </div>
+                {/* [BTL-2026-12-15] dealers whose ERP email was already taken */}
+                {(bulkResult.fallbacks?.length ?? 0) > 0 && (
+                  <div style={{ fontSize:12,background:"#fef2f2",border:"1px solid #fecaca",borderRadius:8,padding:"8px 12px",marginBottom:8 }}>
+                    <strong style={{ color:"#991b1b" }}>⚠ {bulkResult.fallbacks!.length} dealer(s) got a dealer-code login</strong>
+                    <span style={{ color:"#6b7280" }}> — their ERP email already belongs to another login (one login per email):</span>
+                    <ul style={{ margin:"6px 0 0",paddingLeft:18,color:"#374151" }}>
+                      {bulkResult.fallbacks!.map((f) => (
+                        <li key={f.customerCode}><strong>{f.customerCode}</strong> {f.customerName}: login <code>{f.loginEmail}</code>
+                          {f.erpEmail && <> · ERP email <code>{f.erpEmail}</code> is used by <em>{f.usedBy}</em></>}</li>))}
+                    </ul>
+                  </div>
+                )}
                 {bulkResult.errors.length > 0 && (
                   <details style={{ fontSize:11,color:"#dc2626" }}>
                     <summary style={{ cursor:"pointer",fontWeight:600 }}>
@@ -938,13 +1161,19 @@ export default function AdminUsersPage() {
             totalCount={dealers.length}
           />
 
-          <div className="admin-users-table-wrap">
+          <Pager page={dealerTbl.page} pageSize={dealerTbl.pageSize} total={dealerTbl.total} onPage={dealerTbl.setPage} onPageSize={dealerTbl.setPageSize}/>
+          <div className="admin-users-table-wrap" id="adm-dealers-wrap">
             <table className="admin-users-table">
               <thead>
                 <tr>
-                  <th>Name</th><th>Email</th><th>Dealer Code</th>
-                  <th>Dealer Name</th><th>Phone</th><th>Last Login</th>
-                  <th>Active</th><th style={{ width:190 }}></th>
+                  <SortTh k="name"      label="Name"        {...spOf(dealerTbl)}/>
+                  <SortTh k="email"     label="Email"       {...spOf(dealerTbl)}/>
+                  <SortTh k="code"      label="Dealer Code" {...spOf(dealerTbl)}/>
+                  <SortTh k="dealer"    label="Dealer Name" {...spOf(dealerTbl)}/>
+                  <SortTh k="phone"     label="Phone"       {...spOf(dealerTbl)}/>
+                  <SortTh k="lastLogin" label="Last Login"  {...spOf(dealerTbl)}/>
+                  <SortTh k="active"    label="Active"      {...spOf(dealerTbl)}/>
+                  <th style={{ width:190 }}></th>
                 </tr>
               </thead>
               <tbody>
@@ -953,7 +1182,7 @@ export default function AdminUsersPage() {
                   <tr><td colSpan={8} className="admin-empty-cell">
                     {dealers.length === 0 ? "No dealer accounts yet." : "No dealer accounts match your search."}
                   </td></tr>
-                ) : filteredDealerAccounts.map((d) => (
+                ) : dealerTbl.pageRows.map((d) => (
                   <tr key={d.id}>
                     <td><span className="admin-user-name">{d.displayName}</span></td>
                     <td className="admin-readonly">{d.email}</td>
@@ -977,6 +1206,7 @@ export default function AdminUsersPage() {
               </tbody>
             </table>
           </div>
+          {dealerTbl.total > dealerTbl.pageSize && <Pager page={dealerTbl.page} pageSize={dealerTbl.pageSize} total={dealerTbl.total} onPage={dealerTbl.setPage} onPageSize={dealerTbl.setPageSize} scrollTo="#adm-dealers-wrap"/>}
         </div>
       )}
 
@@ -1132,13 +1362,32 @@ export default function AdminUsersPage() {
             totalCount={staff.length}
           />
 
-          <div className="admin-users-table-wrap">
+          {/* [BTL-2026-11-30] duplicate logins (same e-mail / same name + role) */}
+          {!staffLoading && staffDup.size > 0 && (
+            <div className="admin-dup-bar">
+              <span>⚠ <b>{staffDup.size}</b> duplicate staff login{staffDup.size === 1 ? "" : "s"} found (same e-mail, or same name &amp; role).</span>
+              <button type="button" className={dupOnly ? "admin-save-btn" : "admin-edit-btn"} onClick={() => setDupOnly((v) => !v)}>
+                {dupOnly ? "Show all staff" : "Show duplicates only"}
+              </button>
+              <button type="button" className="admin-dup-del" disabled={!!dupBusy} onClick={deleteAllDuplicates}>
+                {dupBusy ?? `🗑 Delete all ${staffDup.size} duplicate${staffDup.size === 1 ? "" : "s"}`}
+              </button>
+            </div>
+          )}
+
+          <Pager page={staffTbl.page} pageSize={staffTbl.pageSize} total={staffTbl.total} onPage={staffTbl.setPage} onPageSize={staffTbl.setPageSize}/>
+          <div className="admin-users-table-wrap" id="adm-staff-wrap">
             <table className="admin-users-table">
               <thead>
                 <tr>
-                  <th>Name</th><th>Email</th><th>Employee Code</th>
-                  <th>Role</th><th>Phone</th><th>Last Login</th>
-                  <th>Active</th><th style={{ width:190 }}></th>
+                  <SortTh k="name"      label="Name"          {...spOf(staffTbl)}/>
+                  <SortTh k="email"     label="Email"         {...spOf(staffTbl)}/>
+                  <SortTh k="code"      label="Employee Code" {...spOf(staffTbl)}/>
+                  <SortTh k="role"      label="Role"          {...spOf(staffTbl)}/>
+                  <SortTh k="phone"     label="Phone"         {...spOf(staffTbl)}/>
+                  <SortTh k="lastLogin" label="Last Login"    {...spOf(staffTbl)}/>
+                  <SortTh k="active"    label="Active"        {...spOf(staffTbl)}/>
+                  <th style={{ width:190 }}></th>
                 </tr>
               </thead>
               <tbody>
@@ -1147,9 +1396,11 @@ export default function AdminUsersPage() {
                   <tr><td colSpan={8} className="admin-empty-cell">
                     {staff.length === 0 ? "No staff accounts yet." : "No staff accounts match your search."}
                   </td></tr>
-                ) : filteredStaff.map((s) => (
-                  <tr key={s.id}>
-                    <td><span className="admin-user-name">{s.displayName}</span></td>
+                ) : staffTbl.pageRows.map((s) => (
+                  <tr key={s.id} className={staffDup.has(s.id) ? "admin-row--dup" : undefined}>
+                    <td><span className="admin-user-name">{s.displayName}</span>
+                      {staffDup.has(s.id) && <span className="admin-dup-chip" title={`Duplicate of ${staffDup.get(s.id)!.displayName} (${staffDup.get(s.id)!.email})`}>Duplicate</span>}
+                    </td>
                     <td className="admin-readonly">{s.email}</td>
                     <td className="admin-cell-text">{s.employeeCode ?? "—"}</td>
                     <td><span className={`role-chip role-${s.role.toLowerCase()}`}>{s.role}</span></td>
@@ -1165,12 +1416,18 @@ export default function AdminUsersPage() {
                       </button>
                       <button className="admin-reset-btn"
                         onClick={() => openResetModal(s.id, s.displayName, "staff")}>🔑 Reset</button>
+                      {staffDup.has(s.id) && (
+                        <button className="admin-dup-del" disabled={!!dupBusy}
+                          onClick={async () => { if (await deleteDuplicate(s)) { setStaffSuccess(`Duplicate login ${s.displayName} deleted.`); setTimeout(() => setStaffSuccess(null), 4000); } }}>
+                          🗑 Delete</button>
+                      )}
                     </div></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+          {staffTbl.total > staffTbl.pageSize && <Pager page={staffTbl.page} pageSize={staffTbl.pageSize} total={staffTbl.total} onPage={staffTbl.setPage} onPageSize={staffTbl.setPageSize} scrollTo="#adm-staff-wrap"/>}
 
           {!staffLoading && staff.length > 0 && (
             <div style={{ display:"flex",gap:16,marginTop:12,fontSize:12,color:"#6b7280",flexWrap:"wrap" }}>
@@ -1266,17 +1523,18 @@ export default function AdminUsersPage() {
             totalCount={activityTypes.length}
           />
 
-          {/* ── Activity types table ── */}
-          <div className="admin-users-table-wrap">
+          {/* ── Activity types table (default: grouped by Activity Name; click a header to sort) ── */}
+          <Pager page={actTbl.page} pageSize={actTbl.pageSize} total={actTbl.total} onPage={actTbl.setPage} onPageSize={actTbl.setPageSize}/>
+          <div className="admin-users-table-wrap" id="adm-activities-wrap">
             <table className="admin-users-table">
               <thead>
                 <tr>
                   <th style={{ width:44 }}>#</th>
-                  <th>Activity Name</th>
-                  <th style={{ width:80 }}>Type</th>
-                  <th>Subcategory</th>
-                  <th style={{ width:80,textAlign:"center" }}>Max QTY</th>
-                  <th style={{ width:110 }}>Status</th>
+                  <SortTh k="name"   label="Activity Name" {...spOf(actTbl)}/>
+                  <SortTh k="type"   label="Type"          style={{ width:80 }} {...spOf(actTbl)}/>
+                  <SortTh k="sub"    label="Subcategory"   {...spOf(actTbl)}/>
+                  <SortTh k="maxQty" label="Max QTY"       align="center" style={{ width:90 }} {...spOf(actTbl)}/>
+                  <SortTh k="status" label="Status"        style={{ width:110 }} {...spOf(actTbl)}/>
                   <th style={{ width:160 }}></th>
                 </tr>
               </thead>
@@ -1290,80 +1548,79 @@ export default function AdminUsersPage() {
                         : "No activity types match your search."}
                     </td>
                   </tr>
-                ) : (
-                  Object.entries(groupedActivities)
-                    .sort(([a],[b]) => a.localeCompare(b))
-                    .flatMap(([actName, rows]) =>
-                      rows.map((a, subIdx) => (
-                        <tr key={a.id} style={{
-                          background: subIdx % 2 === 0 ? "#fff" : "#f8fafc",
-                          borderTop: subIdx === 0 ? "2px solid #e2e8f0" : "1px solid #f1f5f9",
-                        }}>
-                          <td className="admin-readonly" style={{ verticalAlign:"middle" }}>
-                            {subIdx === 0
-                              ? <span>{Object.keys(groupedActivities).sort().indexOf(actName)+1}</span>
-                              : <span style={{ color:"#cbd5e1" }}>↳</span>}
-                          </td>
+                ) : actTbl.pageRows.map((a, i, arr) => {
+                  // Same-name rows that follow each other show as a group (↳), like before
+                  const isFirst = i === 0 || arr[i - 1].activityName !== a.activityName || (actTbl.sortKey !== null && actTbl.sortKey !== "name");
+                  return (
+                    <tr key={a.id} style={{
+                      background: i % 2 === 0 ? "#fff" : "#f8fafc",
+                      borderTop: isFirst ? "2px solid #e2e8f0" : "1px solid #f1f5f9",
+                    }}>
+                      <td className="admin-readonly" style={{ verticalAlign:"middle" }}>
+                        {isFirst
+                          ? <span>{groupNo.get(a.activityName) ?? ""}</span>
+                          : <span style={{ color:"#cbd5e1" }}>↳</span>}
+                      </td>
 
-                          <td style={{ verticalAlign:"middle" }}>
-                            {subIdx === 0
-                              ? <span className="admin-user-name">{a.activityName}</span>
-                              : <span style={{ color:"#9ca3af",fontSize:12 }}>{a.activityName}</span>}
-                          </td>
+                      <td style={{ verticalAlign:"middle" }}>
+                        {isFirst
+                          ? <span className="admin-user-name">{a.activityName}</span>
+                          : <span style={{ color:"#9ca3af",fontSize:12 }}>{a.activityName}</span>}
+                      </td>
 
-                          <td style={{ verticalAlign:"middle" }}>
-                            <span style={{
-                              fontSize:11,fontWeight:700,padding:"3px 10px",borderRadius:4,display:"inline-block",
-                              background: a.activityType==="ATL"?"#eff6ff":"#f0fdf4",
-                              color: a.activityType==="ATL"?"#1e40af":"#166534",
-                              border:`1px solid ${a.activityType==="ATL"?"#bfdbfe":"#bbf7d0"}`,
-                              opacity: subIdx === 0 ? 1 : 0.5,
-                            }}>{a.activityType||"—"}</span>
-                          </td>
+                      <td style={{ verticalAlign:"middle" }}>
+                        <span style={{
+                          fontSize:11,fontWeight:700,padding:"3px 10px",borderRadius:4,display:"inline-block",
+                          background: a.activityType==="ATL"?"#eff6ff":"#f0fdf4",
+                          color: a.activityType==="ATL"?"#1e40af":"#166534",
+                          border:`1px solid ${a.activityType==="ATL"?"#bfdbfe":"#bbf7d0"}`,
+                          opacity: isFirst ? 1 : 0.5,
+                        }}>{a.activityType||"—"}</span>
+                      </td>
 
-                          <td>
-                            {a.subcategory
-                              ? <span style={{ fontSize:12,fontWeight:500,color:"#1e3a5f",
-                                  background:"#f1f5f9",border:"1px solid #e2e8f0",
-                                  borderRadius:5,padding:"2px 9px",display:"inline-block" }}>
-                                  {a.subcategory}
-                                </span>
-                              : <span style={{ color:"#cbd5e1",fontSize:12 }}>—</span>}
-                          </td>
-
-                          <td style={{ textAlign:"center" }}>
-                            <span style={{ fontSize:12,fontWeight:700,color:"#374151",
-                              background:"#fafafa",border:"1px solid #e2e8f0",
-                              borderRadius:5,padding:"2px 10px",display:"inline-block" }}>
-                              {a.maxQty ?? 5}
+                      <td>
+                        {a.subcategory
+                          ? <span style={{ fontSize:12,fontWeight:500,color:"#1e3a5f",
+                              background:"#f1f5f9",border:"1px solid #e2e8f0",
+                              borderRadius:5,padding:"2px 9px",display:"inline-block" }}>
+                              {a.subcategory}
                             </span>
-                          </td>
+                          : <span style={{ color:"#cbd5e1",fontSize:12 }}>—</span>}
+                      </td>
 
-                          <td>
-                            <span className={`admin-status-pill ${a.isActive?"admin-status-pill--active":"admin-status-pill--inactive"}`}>
-                              <span className="admin-status-dot"/>{a.isActive?"Active":"Inactive"}
-                            </span>
-                          </td>
+                      <td style={{ textAlign:"center" }}>
+                        <span style={{ fontSize:12,fontWeight:700,color:"#374151",
+                          background:"#fafafa",border:"1px solid #e2e8f0",
+                          borderRadius:5,padding:"2px 10px",display:"inline-block" }}>
+                          {a.maxQty ?? 5}
+                        </span>
+                      </td>
 
-                          <td>
-                            <div className="admin-row-actions">
-                              <button className="admin-edit-btn"
-                                onClick={() => openEditActivity(a)}>
-                                ✏ Edit
-                              </button>
-                              <button className={a.isActive?"admin-cancel-btn":"admin-save-btn"}
-                                onClick={() => handleToggleActivity(a.id, a.isActive)}>
-                                {a.isActive?"Deactivate":"Activate"}
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))
-                    )
-                )}
+                      <td>
+                        <span className={`admin-status-pill ${a.isActive?"admin-status-pill--active":"admin-status-pill--inactive"}`}>
+                          <span className="admin-status-dot"/>{a.isActive?"Active":"Inactive"}
+                        </span>
+                      </td>
+
+                      <td>
+                        <div className="admin-row-actions">
+                          <button className="admin-edit-btn"
+                            onClick={() => openEditActivity(a)}>
+                            ✏ Edit
+                          </button>
+                          <button className={a.isActive?"admin-cancel-btn":"admin-save-btn"}
+                            onClick={() => handleToggleActivity(a.id, a.isActive)}>
+                            {a.isActive?"Deactivate":"Activate"}
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
+          {actTbl.total > actTbl.pageSize && <Pager page={actTbl.page} pageSize={actTbl.pageSize} total={actTbl.total} onPage={actTbl.setPage} onPageSize={actTbl.setPageSize} scrollTo="#adm-activities-wrap"/>}
 
           {!actLoading && activityTypes.length > 0 && (
             <div style={{ display:"flex",gap:16,marginTop:12,fontSize:12,color:"#6b7280",flexWrap:"wrap" }}>

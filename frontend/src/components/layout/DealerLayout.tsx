@@ -1,7 +1,8 @@
 // src/components/layout/DealerLayout.tsx
 import { useEffect, useState } from "react";
 import { Outlet, useNavigate, useLocation } from "react-router-dom";
-import { getDealerUser, dealerLogout } from "../../services/dealerAuthService";
+import { useMsal } from "@azure/msal-react";
+import { getDealerUser, dealerLogout, isSsoStaffSession } from "../../services/dealerAuthService";
 import DealerSidebar from "./DealerSidebar";
 import DealerNavbar from "./DealerNavbar";
 import "./AppLayout.css";
@@ -16,6 +17,7 @@ export default function DealerLayout({ onLogout }: DealerLayoutProps) {
   const navigate = useNavigate();
   const location = useLocation();
   const dealer   = getDealerUser();
+  const { instance } = useMsal();
 
   const [collapsed,  setCollapsed]  = useState(
     () => localStorage.getItem(SIDEBAR_KEY) === "true"
@@ -55,7 +57,12 @@ export default function DealerLayout({ onLogout }: DealerLayoutProps) {
   }, []);
 
   const handleLogout = () => {
+    const viaMicrosoft = isSsoStaffSession();   // [BTL-2026-12-21]
     dealerLogout();
+    if (viaMicrosoft) {   // also leave Microsoft, or the user is signed straight back in
+      instance.logoutRedirect({ postLogoutRedirectUri: window.location.origin }).catch(console.error);
+      return;
+    }
     onLogout?.();
     navigate("/", { replace: true });
   };
@@ -84,6 +91,7 @@ export default function DealerLayout({ onLogout }: DealerLayoutProps) {
           onLogout={handleLogout}
           dealerName={dealer?.dealerName || dealer?.displayName}
           dealerCode={dealer?.dealerCode}
+          role={dealer?.role}
         />
       </div>
 

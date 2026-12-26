@@ -70,10 +70,29 @@ public class ProposalActivity
     // Step 5: Accounts issued the CN — Checker records the CN number
     public DateTimeOffset? CnProcessedAt { get; set; }
     [MaxLength(50)]
-    public string?         CnNumber           { get; set; }   // NEW
-    public string?         CnProcessedByEmail { get; set; }   // NEW
+    public string?         CnNumber           { get; set; }
+    public string?         CnProcessedByEmail { get; set; }
 
-    public string? DailyData { get; set; }  // JSON: [{date, enquiryPlanned, enquiryActual, ...}]
+    // ── NEW [2026-11-16] Accounts actions (Pending / Reject / Revise / Cleared) ──
+    [MaxLength(1000)]
+    public string?         CnAccountsNote          { get; set; }   // last Accounts note (reject/revise reason)
+    public DateTimeOffset? CnAccountsActionAt      { get; set; }
+    [MaxLength(200)]
+    public string?         CnAccountsActionByEmail { get; set; }
+    public DateTimeOffset? CnClearedAt             { get; set; }
+
+    public string? DailyData { get; set; }
+
+    // [BTL-2026-12-12] actual expense entered in post-activity (may differ from the approved budget)
+    public decimal?        ActualBudget      { get; set; }
+    // [BTL-2026-12-12] last "missing post-activity details" mail (max one per day)
+    public DateTimeOffset? MissingInfoMailAt { get; set; }
+
+    // [BTL-2026-12-15] Post-activity "Forfeit": activity not done / claim given up → no CN, no reminders
+    public bool            Forfeited     { get; set; }
+    public string?         ForfeitReason { get; set; }
+    public string?         ForfeitedBy   { get; set; }
+    public DateTimeOffset? ForfeitedAt   { get; set; }
 
     public List<ActivityMedia> MediaFiles { get; set; } = new();
 }
@@ -86,4 +105,9 @@ public enum CnStatus
     RsmRejected         = 3,
     SentToAccounts      = 4,
     CnProcessed         = 5,
+    // ── NEW [2026-11-16] — appended so existing stored values stay valid ──
+    CnPending           = 6,   // Accounts acknowledged, CN to be issued
+    CnCleared           = 7,   // Accounts closed the CN after processing
+    AccountsRejected    = 8,   // Accounts rejected → back to Checker (re-send to RSM)
+    AccountsRevision    = 9,   // Accounts asked for correction → Checker/dealer fix and re-send to Accounts
 }

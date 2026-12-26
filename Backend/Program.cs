@@ -8,6 +8,9 @@ using BGL_BT_App.Backend.Auth;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
+using Microsoft.AspNetCore.StaticFiles;
+using Microsoft.AspNetCore.ResponseCompression;   // [BTL-2026-12-02] gzip / brotli for API JSON
+using System.IO.Compression;
 using Microsoft.IdentityModel.Tokens;
 using System.IdentityModel.Tokens.Jwt;
 using System.Text;
@@ -176,6 +179,17 @@ builder.Services.Configure<IISServerOptions>(o =>
 
 // ── Core services ─────────────────────────────────────────────────────────────
 builder.Services.AddControllers();
+
+// [BTL-2026-12-02] Compress API responses (the /api/proposals JSON is large).
+// Default MIME list = JSON, JS, CSS, HTML, XML, text — not images / video / SSE.
+builder.Services.AddResponseCompression(o =>
+{
+    o.EnableForHttps = true;
+    o.Providers.Add<BrotliCompressionProvider>();
+    o.Providers.Add<GzipCompressionProvider>();
+});
+builder.Services.Configure<BrotliCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
+builder.Services.Configure<GzipCompressionProviderOptions>(o => o.Level = CompressionLevel.Fastest);
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 builder.Services.AddScoped<IUserService, UserService>();
@@ -189,18 +203,28 @@ builder.Services.AddSingleton<GraphAppTokenService>();
 // (the nightly safety-net loop). Both share the same stateless logic.
 builder.Services.AddSingleton<DailyDigestService>();
 builder.Services.AddHostedService<ErpAutoSyncService>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<DailyDigestService>());
+// [BTL-2026-12-21] daily post-activity reminder (dealer + RSM/TSM/Commando + Checker); also run on demand
+builder.Services.AddSingleton<PostActivityReminderService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<PostActivityReminderService>());
+// 27.10.2026 — midnight digest switched OFF: the state-wise summary mail now goes out
+// immediately on "Forward Selected to Final Approver" (POST /api/proposals/forward-now).
+// DailyDigestService stays registered (above) because it is still the app-only fallback sender.
+// builder.Services.AddHostedService(sp => sp.GetRequiredService<DailyDigestService>());
 
 // ── Email ─────────────────────────────────────────────────────────────────────
 builder.Services.AddHttpClient<GraphEmailService>();
 builder.Services.AddScoped<IEmailService, GraphEmailService>();
 builder.Services.Configure<SmtpSettings>(builder.Configuration.GetSection("Smtp"));
 builder.Services.AddScoped<AuditLogService>();
+builder.Services.AddScoped<AccountsAccessService>();
+builder.Services.AddScoped<AzureDirectorySyncService>();
 // ── CN (Credit Note) workflow ─────────────────────────────────────────────────
 builder.Services.AddHttpClient("cn-graph", c => c.Timeout = TimeSpan.FromMinutes(5));
 builder.Services.AddHttpClient("cn-media", c => c.Timeout = TimeSpan.FromMinutes(2));
 builder.Services.AddScoped<CnAttachmentLoader>();
 builder.Services.AddScoped<CnEmailService>();
+// ── Dealer Old/New from RRERP (shared by eligibility, CAC limit, Dealer Mapping) ──
+builder.Services.AddScoped<DealerTypeService>();
 // ── Chat — SignalR + AI bot with DB access ────────────────────────────────────
 builder.Services.AddSignalR(opts =>
 {
@@ -218,6 +242,8 @@ builder.Services.AddScoped<IWhatsAppService, WhatsAppService>();
 
 // ── Build ─────────────────────────────────────────────────────────────────────
 var app = builder.Build();
+
+app.UseResponseCompression();   // [BTL-2026-12-02] must run before static files / controllers
 
 app.Use(async (context, next) =>
 {
@@ -247,8 +273,48 @@ if (app.Environment.IsDevelopment())
     });
 }
 
+// ── NEW: API responses are never cached by the browser ───────────────────────
+// (proposal lists, dealer mapping etc. always fresh after a deploy or an edit)
+app.Use(async (context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api"))
+    {
+        context.Response.OnStarting(() =>
+        {
+            context.Response.Headers.CacheControl = "no-store, no-cache, max-age=0";
+            context.Response.Headers.Pragma       = "no-cache";
+            return Task.CompletedTask;
+        });
+    }
+    await next();
+});
+
+// ── NEW: cache rules for the React build in wwwroot ──────────────────────────
+//   index.html, version.json, /template/*  → never cached (fresh after every deploy)
+//   /assets/*  (Vite files, hash in file name) → cached 1 year (name changes every build)
+//   /uploads/* and everything else          → unchanged (browser default)
+var staticOptions = new StaticFileOptions
+{
+    OnPrepareResponse = ctx =>
+    {
+        var path = ctx.Context.Request.Path;
+        var name = ctx.File.Name;
+
+        if (name.Equals("index.html",   StringComparison.OrdinalIgnoreCase) ||
+            name.Equals("version.json", StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWithSegments("/template"))
+        {
+            NoCache(ctx);
+        }
+        else if (path.StartsWithSegments("/assets"))
+        {
+            ctx.Context.Response.Headers.CacheControl = "public, max-age=31536000, immutable";
+        }
+    },
+};
+
 app.UseDefaultFiles();
-app.UseStaticFiles();
+app.UseStaticFiles(staticOptions);          // ← was app.UseStaticFiles();
 app.UseCors("FrontendPolicy");
 app.UseAuthentication();
 app.UseAuthorization();
@@ -256,5 +322,15 @@ app.MapControllers();
 app.MapHub<ChatHub>("/hubs/chat");
 // ── Health check endpoint ─────────────────────────────────────────────────────
 app.MapGet("/api/health", () => "Testing...").AllowAnonymous();
-app.MapFallbackToFile("index.html");
+// SPA fallback (deep links like /rsm-form, /cn-tracker) — index.html never cached
+app.MapFallbackToFile("index.html", new StaticFileOptions { OnPrepareResponse = NoCache });   // ← was app.MapFallbackToFile("index.html");
 app.Run();
+
+// ── Helper: "never cache this file" headers ──────────────────────────────────
+static void NoCache(StaticFileResponseContext ctx)
+{
+    var h = ctx.Context.Response.Headers;
+    h.CacheControl = "no-store, no-cache, must-revalidate, max-age=0";
+    h.Pragma       = "no-cache";
+    h.Expires      = "0";
+}

@@ -62,6 +62,46 @@ internal class ErpSyncEmployeeRow
     public string MobileNo      { get; set; } = "";
 }
 
+// [BTL-2026-11-30] One person = one staff login. An ERP employee whose code has no login yet is first
+// matched to an EXISTING account (same real e-mail, else same name + role with no code). A match is
+// LINKED (EmployeeCode filled in) instead of creating a second login, so the sync never creates
+// duplicates again. Used by the hourly sync AND by Admin → Staff bulk preview / import.
+public static class StaffAccountMatcher
+{
+    public static readonly string[] StaffRoles = { "RSM", "TSM", "ZSM", "Commando" };
+
+    public static bool IsRealEmail(string? e) =>
+        !string.IsNullOrWhiteSpace(e) && e.Contains('@')
+        && !e.Trim().EndsWith("@staff.bgauss.local", StringComparison.OrdinalIgnoreCase);
+
+    /// <returns>existing account that is this employee, or null (= safe to create)</returns>
+    public static User? Match(IEnumerable<User> users, string? email, string? name, string? role)
+    {
+        if (IsRealEmail(email))
+        {
+            var e = email!.Trim();
+            var byEmail = users.FirstOrDefault(u => string.Equals((u.Email ?? "").Trim(), e, StringComparison.OrdinalIgnoreCase));
+            if (byEmail is not null) return byEmail;
+        }
+        var key = DealerNameMatcher.Normalize(name);
+        if (key.Length == 0) return null;
+        var byName = users.Where(u => string.IsNullOrWhiteSpace(u.EmployeeCode)
+                                   && StaffRoles.Contains(u.Role)
+                                   && (role is null || u.Role == role)
+                                   && DealerNameMatcher.Normalize(u.DisplayName) == key).ToList();
+        return byName.Count == 1 ? byName[0] : null;    // ambiguous → no guess
+    }
+
+    /// Link the ERP code to a matched STAFF account (never to a Dealer / Azure user). Returns true if linked.
+    public static bool Link(User u, string employeeCode)
+    {
+        if (!StaffRoles.Contains(u.Role) || !string.IsNullOrWhiteSpace(u.EmployeeCode)) return false;
+        u.EmployeeCode = employeeCode;
+        u.UpdatedAt    = DateTime.UtcNow;
+        return true;
+    }
+}
+
 public class ErpAutoSyncService : BackgroundService
 {
     private readonly IServiceScopeFactory     _scopeFactory;
@@ -228,6 +268,8 @@ public class ErpAutoSyncService : BackgroundService
         var existing = await db.Users
             .Where(u => u.EmployeeCode != null)
             .ToDictionaryAsync(u => u.EmployeeCode!, ct);
+        // [BTL-2026-11-30] every account, for the "same person" check (tracked — a match gets its code linked)
+        var allUsers = await db.Users.ToListAsync(ct);
 
         const string defaultPassword = "Auto@123";
         var passwordHash = PasswordHasher.Hash(defaultPassword);
@@ -255,16 +297,26 @@ public class ErpAutoSyncService : BackgroundService
             var role = EmployeeRoleMap.ToRole(row.DesignationId) ?? (row.DesignationId == 8 ? "RSM" : null);
             if (role is null) continue; // not an eligible designation
 
-            var email = !string.IsNullOrWhiteSpace(row.EmailId) && row.EmailId.Contains('@')
+            // [BTL-2026-11-30] same person already has a login → link the code, do NOT create a duplicate
+            var same = StaffAccountMatcher.Match(allUsers, row.EmailId, row.EmployeeName, role);
+            if (same is not null)
+            {
+                if (StaffAccountMatcher.Link(same, row.EmployeeCode)) { existing[row.EmployeeCode] = same; updated++; }
+                else _log.LogInformation("ERP sync: {Code} ({Name}) not created — e-mail/name already used by account {Id}.",
+                         row.EmployeeCode, row.EmployeeName, same.Id);
+                continue;
+            }
+
+            var email = StaffAccountMatcher.IsRealEmail(row.EmailId)
                 ? row.EmailId.Trim().ToLower()
                 : $"{row.EmployeeCode.Trim().ToLower()}@staff.bgauss.local";
 
-            if (await db.Users.AnyAsync(u => u.Email.ToLower() == email.ToLower(), ct))
+            if (allUsers.Any(u => string.Equals(u.Email, email, StringComparison.OrdinalIgnoreCase)))
                 email = $"{row.EmployeeCode.Trim().ToLower()}@staff.bgauss.local";
 
             var nameParts = row.EmployeeName.Trim().Split(' ');
 
-            db.Users.Add(new User
+            var newStaff = new User
             {
                 Email          = email,
                 DisplayName    = row.EmployeeName.Trim(),
@@ -277,7 +329,10 @@ public class ErpAutoSyncService : BackgroundService
                 PhoneNumber    = string.IsNullOrWhiteSpace(row.MobileNo) ? null : row.MobileNo.Trim(),
                 IsActive       = true,
                 CreatedByEmail = "erp-auto-sync",
-            });
+            };
+            db.Users.Add(newStaff);
+            allUsers.Add(newStaff);                       // a 2nd ERP row for the same person now matches it
+            existing[row.EmployeeCode] = newStaff;
             created++;
         }
 

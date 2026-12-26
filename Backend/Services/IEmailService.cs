@@ -21,6 +21,16 @@ public interface IEmailService
     Task<(bool Sent, string? Error)> SendTeamNotificationMailAsync(
         Proposal p, string? rsmEmail, string? tsmEmail, string? commandoEmail, string graphToken);
 
+    // [BTL-2026-12-02] Post-activity submitted → Checker (ApproverEmail) + ApproverEmail2,
+    // Cc + Reply-To = the login user who submitted it.
+    Task<(bool Sent, string? Error)> SendPostActivitySubmittedMailAsync(
+        Proposal p, string actorEmail, string actorName, string graphToken);
+
+    // [BTL-2026-12-12] Post-activity saved with missing details → dealer + RSM/TSM/Commando + Checker
+    Task<(bool Sent, string? Error)> SendPostActivityMissingInfoMailAsync(
+        Proposal p, IReadOnlyList<(string Activity, IReadOnlyList<string> Missing)> items,
+        IReadOnlyList<string> to, IReadOnlyList<string> cc, string actorName, bool reminder = false);  // [BTL-2026-12-21] reminder = daily reminder wording
+
     // Public/unauthenticated flows (forgot-password) — app-only token.
     Task<(bool Sent, string? Error)> SendPasswordResetEmailAsync(
         string toEmail, string displayName, string resetLink);
